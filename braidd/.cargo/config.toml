@@ -1,0 +1,3 @@
+# The service's image holds nothing but this one program.
+[target.'cfg(target_env = "gnu")']
+rustflags = ["-C", "target-feature=+crt-static"]

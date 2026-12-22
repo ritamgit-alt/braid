@@ -7,9 +7,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-target=x86_64-unknown-linux-musl
-rustup target add $target
-(cd braidd && cargo build --release --target $target)
+# With its target named, cargo builds only the program itself without shared libraries.
+target=$(rustc -vV | sed -n 's/^host: //p')
+(cd braidd && cargo build --release --target "$target")
+file "braidd/target/$target/release/braidd" | grep -q static
 
 # virtax takes a service's program from an image. This registry is on an address that only this
 # server has, and virtax takes from such an address only when it is given a sign-in for it.
@@ -17,7 +18,7 @@ bridge=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gatewa
 docker inspect braid-registry > /dev/null 2>&1 ||
     docker run -d --name braid-registry -p 127.0.0.1:5000:5000 -p "$bridge:5000:5000" registry:2
 printf 'FROM scratch\nCOPY braidd /braidd\nENTRYPOINT ["/braidd"]\n' |
-    docker build -q -t 127.0.0.1:5000/braidd -f - braidd/target/$target/release
+    docker build -q -t 127.0.0.1:5000/braidd -f - "braidd/target/$target/release"
 docker push -q 127.0.0.1:5000/braidd
 digest=$(docker inspect 127.0.0.1:5000/braidd --format '{{index .RepoDigests 0}}' | sed 's/.*@//')
 

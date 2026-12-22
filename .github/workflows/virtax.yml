@@ -4,24 +4,22 @@ on:
     paths: [infra/**, src/**, tests/**, python/braid/**, braidd/**, .github/workflows/virtax.yml]
 permissions:
   contents: read
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
 jobs:
   machine:
     runs-on: ubuntu-26.04
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
-      - run: .github/make-room
       - run: uname -r; nproc; free -m; df -h /; grep -m1 'model name' /proc/cpuinfo
-      - name: Build the tests to run anywhere
+      - name: Make room, and build the tests to run anywhere
         run: |
+          .github/make-room &
           rustup target add x86_64-unknown-linux-musl
           cargo test --offline --target x86_64-unknown-linux-musl --no-run --test arena --test patch --message-format json |
             jq -r 'select(.profile.test == true) | .executable // empty' > programs
           cat programs
           mkdir built && for it in $(cat programs); do cp "$it" "built/$(basename "$it" | sed 's/-[0-9a-f]*$//')"; done
+          wait $!
       - run: infra/up
       - run: |
           . ~/virtax/env
@@ -35,15 +33,18 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - run: .github/make-room
       - uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             braidd/target
           key: fork-${{ hashFiles('braidd/Cargo.lock') }}
-      - name: Build the library with the oldest Rust it supports
-        run: docker run --rm -u "$(id -u)" -e HOME=/tmp -v "$PWD:/braid" -w /braid rust:1.71-slim-bookworm ./build
+      - name: Make room, and build the library with the oldest Rust it supports
+        run: |
+          .github/make-room &
+          docker run --rm -u "$(id -u)" -e HOME=/tmp -v "$PWD:/braid" -w /braid rust:1.71-slim-bookworm ./build
+          (cd braidd && cargo build --release --target x86_64-unknown-linux-gnu)
+          wait $!
       - run: infra/up-braid
       - run: |
           . ~/virtax/env
