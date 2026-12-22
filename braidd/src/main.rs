@@ -22,15 +22,19 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{sleep, timeout};
 use virtax::{Block, Client, Device, MachineId, Net, Phase, PointId, PointState, RemoveDisks};
 
 const PORT: u16 = 7077;
 const MOST_COPIES: u32 = 64;
+/// How many forks of one machine there may be at once, with those that are going. Copies take longer to
+/// go than to come, so a program that forks over and over would fill the worker with them.
+const AT_ONCE: usize = 2;
 /// A fork that nobody ended is removed after this long.
 const LONGEST: Duration = Duration::from_secs(60 * 60);
 /// How long a copy may take to run once it is asked for.
@@ -46,6 +50,8 @@ struct Fork {
     state: State,
     point: Option<PointId>,
     copies: HashMap<MachineId, Copy>,
+    /// One of the machine's AT_ONCE. It is free again once all of the fork is gone.
+    room: Option<OwnedSemaphorePermit>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -66,6 +72,8 @@ struct Service {
     client: Client,
     worker: tonic::transport::Channel,
     forks: Mutex<HashMap<String, Fork>>,
+    /// For each machine that has forks, the room it has for them.
+    rooms: Mutex<HashMap<MachineId, Arc<Semaphore>>>,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -81,7 +89,7 @@ async fn main() -> Result<(), Failure> {
     );
     // From VIRTAX_API and VIRTAX_API_KEY, which the cluster's file sets.
     let client = Client::from_env().await?;
-    let service = Arc::new(Service { client, worker, forks: Mutex::default() });
+    let service = Arc::new(Service { client, worker, forks: Mutex::default(), rooms: Mutex::default() });
     let listener = TcpListener::bind((listen, PORT)).await?;
     println!("braidd listens on {listen}:{PORT}");
     loop {
@@ -104,6 +112,10 @@ async fn main() -> Result<(), Failure> {
 impl Service {
     fn forks(&self) -> MutexGuard<'_, HashMap<String, Fork>> {
         self.forks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn rooms(&self) -> MutexGuard<'_, HashMap<MachineId, Arc<Semaphore>>> {
+        self.rooms.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     async fn serve(self: Arc<Self>, mut stream: TcpStream, caller: SocketAddr) -> Result<(), Failure> {
@@ -211,7 +223,7 @@ impl Service {
         if forks.values().any(|fork| fork.copies.contains_key(&parent)) {
             return Err("a copy can't fork".into());
         }
-        let fork = Fork { parent, address, state: State::Capturing, point: None, copies: HashMap::new() };
+        let fork = Fork { parent, address, state: State::Capturing, point: None, copies: HashMap::new(), room: None };
         forks.insert(id.into(), fork);
         let (service, id) = (self.clone(), id.to_owned());
         tokio::spawn(async move {
@@ -234,6 +246,10 @@ impl Service {
     async fn make(self: Arc<Self>, id: &str, copies: u32) -> Result<(), Failure> {
         let ended = || Failure::from("the fork was ended");
         let parent = self.forks().get(id).ok_or_else(ended)?.parent.clone();
+        let rooms = self.rooms().entry(parent.clone()).or_insert_with(|| Arc::new(Semaphore::new(AT_ONCE))).clone();
+        let room = rooms.acquire_owned().await?;
+        self.forks().get_mut(id).ok_or_else(ended)?.room = Some(room);
+        let start = Instant::now();
         let point = self.client.machine(&parent).capture().name(format!("braid {id}")).label(LABEL, id).await?;
         // Known at once, so that it is removed whatever happens next.
         let known = self.forks().get_mut(id).map(|fork| fork.point = Some(point.id.clone())).is_some();
@@ -247,6 +263,7 @@ impl Service {
         }
         // From here on nothing the program hears can be in the copies' memory.
         self.forks().get_mut(id).ok_or_else(ended)?.state = State::Forked;
+        println!("fork {id}: the point was ready after {} ms", start.elapsed().as_millis());
 
         let point = Arc::new(point);
         let mut making = tokio::task::JoinSet::new();
@@ -257,6 +274,7 @@ impl Service {
         while let Some(made) = making.join_next().await {
             made??;
         }
+        println!("fork {id}: all copies ran after {} ms", start.elapsed().as_millis());
         Ok(())
     }
 
@@ -327,6 +345,7 @@ impl Service {
     }
 
     async fn clean(self: Arc<Self>, id: String, fork: Fork) {
+        let start = Instant::now();
         let mut going = tokio::task::JoinSet::new();
         for machine in fork.copies.into_keys() {
             let service = self.clone();
@@ -338,6 +357,9 @@ impl Service {
         {
             eprintln!("fork {id}: its point stays: {error}");
         }
+        println!("fork {id}: gone {} ms after it ended", start.elapsed().as_millis());
+        drop(fork.room);
+        self.rooms().retain(|_, rooms| Arc::strong_count(rooms) > 1);
     }
 
     /// Ends a copy's machine and removes it with its disks.

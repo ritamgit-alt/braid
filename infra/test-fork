@@ -11,7 +11,14 @@ boot=$(vx disk from-image docker.io/library/python:3.12-slim --name fork-boot --
 vx disk wait "$boot"
 machine=$(vx machine create "$boot" --name program --cpus 1 --memory 512M --net "eth0=$net" --wait --json -- sleep infinity | id)
 in_it() { vx machine exec --no-terminal "$machine" --env BRAID_COPIES=machines --env PYTHONPATH=/braid/python -- "$@"; }
-trap 'echo "== the service said"; sudo cat /var/lib/virtax/services/host/braid/log' EXIT
+ended() {
+    kill $(jobs -p) 2> /dev/null || true
+    echo "== what there was, every 3 seconds"
+    cat /tmp/there || true
+    echo "== the service said"
+    sudo cat /var/lib/virtax/services/host/braid/log
+}
+trap ended EXIT
 
 tar -cz python examples infra | vx machine exec --no-terminal --input "$machine" -- sh -c 'mkdir /braid && tar -xz -C /braid'
 in_it pip install --quiet --root-user-action=ignore numpy
@@ -21,7 +28,16 @@ echo "== in this one machine, with processes as copies"
 in_it env BRAID_COPIES=processes python3 /braid/python/tests/test_use.py
 
 echo "== $forks forks of $copies"
+while sleep 3; do
+    echo "$(vx machine list --json | jq '.machines | length') machines, $(vx point list --json | jq '.points | length') points," \
+        "$(vx disk list --json | jq '.disks | length') disks, pool: $(vx cluster pool | sed -n 2p)"
+done > /tmp/there &
 in_it python3 /braid/infra/many-forks.py "$forks" "$copies"
+kill $!
+# The program itself, and the copies of at most two forks: the one it makes and the one that goes.
+most=$(sort -n /tmp/there | tail -1 | cut -d' ' -f1)
+echo "at most $most machines at once"
+[ "$most" -le $((1 + 2 * (copies - 1))) ]
 
 echo "== a picture"
 in_it python3 /braid/examples/render.py --copies 1 --width 320 --height 180 | tee /tmp/one
