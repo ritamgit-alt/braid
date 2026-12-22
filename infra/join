@@ -6,9 +6,9 @@
 #     infra/join meet NEED TELL   reads theirs from said-*/here, picks NEED of them, and links those
 #     infra/join stay           on a worker: waits until the control server is done with it, or gone
 #
-# The workers `meet` picks have the same processor with the same features, as a running machine can't go on
-# with one that lacks something it uses. Of those it prefers servers of one region, as a machine's memory
-# goes between them.
+# The workers `meet` picks have processors with the same features, as a running machine can't go on with one
+# that lacks something it uses. Of those it prefers the same processor, so that they are equally fast, and
+# then servers of one region, as a machine's memory goes between them.
 # It adds to the file TELL role=control, worker or none, at=this server's address, and workers=theirs. All
 # servers read the same and so pick the same.
 set -euo pipefail
@@ -33,14 +33,15 @@ say)
     ;;
 meet)
     need=$2 tell=$3
-    # The processor that most servers have first, and of its servers the regions with the most of them.
-    mapfile -t all < <(awk '{line[NR] = $0; cpu[NR] = $2; both[NR] = $1 " " $2; n[$2]++; m[$1 " " $2]++}
-        END {for (i in line) print n[cpu[i]], cpu[i], m[both[i]], line[i]}' said-*/here |
-        sort -k1,1nr -k2,2 -k3,3nr -k4 | cut -d' ' -f4-)
+    # The features that most servers have first, then the processor, then the region.
+    mapfile -t all < <(awk '{line[NR] = $0; split($2, it, ":"); can[NR] = it[2]; cpu[NR] = $2; both[NR] = $1 " " $2
+            n[it[2]]++; k[$2]++; m[$1 " " $2]++}
+        END {for (i in line) print n[can[i]], can[i], k[cpu[i]], cpu[i], m[both[i]], line[i]}' said-*/here |
+        sort -k1,1nr -k2,2 -k3,3nr -k4,4 -k5,5nr -k6 | cut -d' ' -f6-)
     printf '%s\n' "${all[@]}" | cut -d' ' -f1,2
     workers=("${all[@]:0:need-1}") rest=("${all[@]:need-1}")
-    if [ "$(printf '%s\n' "${workers[@]}" | cut -d' ' -f2 | sort -u | wc -l)" -ne 1 ]; then
-        echo "no $((need - 1)) of these servers have the same processor: start again" >&2
+    if [ "$(printf '%s\n' "${workers[@]}" | cut -d' ' -f2 | cut -d: -f2 | sort -u | wc -l)" -ne 1 ]; then
+        echo "no $((need - 1)) of these servers have processors with the same features: start again" >&2
         exit 1
     fi
     # Any processor will do for the control server. One in the workers' region is best.

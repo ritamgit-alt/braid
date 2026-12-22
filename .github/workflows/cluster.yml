@@ -12,7 +12,7 @@ concurrency:
   group: cluster
   cancel-in-progress: true
 env:
-  STARTED: 10
+  STARTED: 12
 jobs:
   build:
     runs-on: ubuntu-26.04
@@ -39,7 +39,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        number: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        number: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     runs-on: ubuntu-26.04
     timeout-minutes: 40
     env:
