@@ -17,6 +17,10 @@
 //!
 //! Nobody says who they are. The worker knows which machine a packet's address belongs to, and
 //! virtax lets no machine send from another's.
+//!
+//! The service on the program's worker makes the fork and keeps track of it. A copy may run on another
+//! worker and ask the service there, which has never heard of the fork. So what a copy needs to know is
+//! in its machine's labels, which every worker can look up.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -44,6 +48,9 @@ const PIECES: u64 = 2 * (64 << 20);
 const START: Duration = Duration::from_secs(60);
 /// What the machines and disks of a fork are labelled with. The value is the fork's ID.
 const LABEL: &str = "braid-fork";
+/// A copy's machine has its number in this label, and the address of the program in the next.
+const NUMBER: &str = "braid-number";
+const PROGRAM: &str = "braid-program";
 
 type Failure = Box<dyn Error + Send + Sync>;
 
@@ -69,6 +76,13 @@ enum State {
 struct Copy {
     number: u32,
     ended: bool,
+}
+
+/// What the labels of a copy's machine say.
+struct Labelled {
+    fork: String,
+    number: u32,
+    program: String,
 }
 
 struct Service {
@@ -140,53 +154,66 @@ impl Service {
             _ => return Err("there is no such question".into()),
         };
         let caller = self.who_is(address).await?;
-        if what == "fork" {
-            let copies = words.get(2).ok_or("how many copies?")?.parse()?;
-            return self.fork(id, copies, caller, address);
+        let its_own = self.forks().get(id).is_some_and(|fork| fork.parent == caller);
+        if !its_own {
+            let copy = match self.labelled(&caller).await {
+                Ok(copy) => copy,
+                // A copy has to know, so it asks again.
+                Err(error) if what == "who" => {
+                    eprintln!("fork {id}: cannot look up {caller}: {error}");
+                    return Ok("wait".into());
+                }
+                Err(error) => return Err(error),
+            };
+            return match (what, copy) {
+                ("fork", Some(_)) => Err("a copy can't fork".into()),
+                ("fork", None) => {
+                    let copies = words.get(2).ok_or("how many copies?")?.parse()?;
+                    self.fork(id, copies, caller, address)
+                }
+                ("who", Some(copy)) if copy.fork == id => Ok(format!("you {} {}", copy.number, copy.program)),
+                ("done", Some(copy)) if copy.fork == id => {
+                    let service = self.clone();
+                    tokio::spawn(async move { service.remove(&caller).await });
+                    Ok("ok".into())
+                }
+                // Ended already, and that is what the program wants.
+                ("end", None) => Ok("ok".into()),
+                ("who" | "ended", _) => Err("there is no such fork".into()),
+                _ => Err("that is not for you to ask".into()),
+            };
         }
 
         let mut forks = self.forks();
-        let Some(fork) = forks.get_mut(id) else {
-            // Ended already, and that is what they want.
-            return match what {
-                "end" | "done" => Ok("ok".into()),
-                _ => Err("there is no such fork".into()),
-            };
-        };
-        let number = match fork.copies.get(&caller) {
-            _ if caller == fork.parent => Some(0),
-            Some(copy) => Some(copy.number),
-            None => None,
-        };
-        match (what, number) {
-            ("who", None) => Ok("wait".into()),
-            ("who", Some(number)) => match &fork.state {
-                State::Failed(why) => Err(why.clone().into()),
-                State::Capturing => Ok("wait".into()),
-                State::Forked => Ok(format!("you {number} {}", fork.address)),
-            },
-            ("ended", Some(0)) => {
-                if let State::Failed(why) = &fork.state {
-                    return Err(why.clone().into());
+        let fork = forks.get(id).ok_or("there is no such fork")?;
+        match (what, &fork.state) {
+            // It did not hear the answer, and asks again.
+            ("fork", _) => Ok("ok".into()),
+            ("end", _) => {
+                if let Some(fork) = forks.remove(id) {
+                    tokio::spawn(self.clone().clean(id.into(), fork));
                 }
+                Ok("ok".into())
+            }
+            ("who" | "ended", State::Failed(why)) => Err(why.clone().into()),
+            ("who", State::Capturing) => Ok("wait".into()),
+            ("who", State::Forked) => Ok(format!("you 0 {}", fork.address)),
+            ("ended", _) => {
                 let ended = fork.copies.values().filter(|copy| copy.ended);
                 Ok(ended.fold("ended".into(), |all, copy| format!("{all} {}", copy.number)))
             }
-            ("end", Some(0)) => {
-                let fork = forks.remove(id).ok_or("there is no such fork")?;
-                tokio::spawn(self.clone().clean(id.into(), fork));
-                Ok("ok".into())
-            }
-            ("done", Some(1..)) => {
-                if let Some(copy) = fork.copies.get_mut(&caller) {
-                    copy.ended = true;
-                }
-                let service = self.clone();
-                tokio::spawn(async move { service.remove(&caller).await });
-                Ok("ok".into())
-            }
             _ => Err("that is not for you to ask".into()),
         }
+    }
+
+    /// Which copy of which fork the machine is, if it is one.
+    async fn labelled(&self, machine: &MachineId) -> Result<Option<Labelled>, Failure> {
+        let labels = self.client.machine(machine).get().await?.labels;
+        let of = |label: &str| labels.get(label).cloned().ok_or(format!("the machine has no label {label}"));
+        if !labels.contains_key(LABEL) {
+            return Ok(None);
+        }
+        Ok(Some(Labelled { fork: of(LABEL)?, number: of(NUMBER)?.parse()?, program: of(PROGRAM)? }))
     }
 
     /// The machine on this worker that has the address.
@@ -217,14 +244,11 @@ impl Service {
         }
         let mut forks = self.forks();
         if let Some(fork) = forks.get(id) {
-            // It did not hear the answer, and asks again.
+            // It asked twice, and the first is quicker by now.
             return if fork.parent == parent { Ok("ok".into()) } else { Err("this ID is taken".into()) };
         }
         if forks.values().any(|fork| fork.parent == parent) {
             return Err("this machine is being forked already".into());
-        }
-        if forks.values().any(|fork| fork.copies.contains_key(&parent)) {
-            return Err("a copy can't fork".into());
         }
         let fork = Fork { parent, address, state: State::Capturing, point: None, copies: HashMap::new(), room: None };
         forks.insert(id.into(), fork);
@@ -271,7 +295,11 @@ impl Service {
 
     async fn make(self: Arc<Self>, id: &str, copies: u32) -> Result<(), Failure> {
         let ended = || Failure::from("the fork was ended");
-        let parent = self.forks().get(id).ok_or_else(ended)?.parent.clone();
+        let (parent, address) = {
+            let forks = self.forks();
+            let fork = forks.get(id).ok_or_else(ended)?;
+            (fork.parent.clone(), fork.address.to_string())
+        };
         let rooms = self.rooms().entry(parent.clone()).or_insert_with(|| Arc::new(Semaphore::new(AT_ONCE))).clone();
         let room = rooms.acquire_owned().await?;
         self.forks().get_mut(id).ok_or_else(ended)?.room = Some(room);
@@ -295,8 +323,8 @@ impl Service {
         let point = Arc::new(point);
         let mut making = tokio::task::JoinSet::new();
         for number in 1..copies {
-            let (service, id, point) = (self.clone(), id.to_owned(), point.clone());
-            making.spawn(async move { service.copy(&id, number, &point).await });
+            let (service, id, point, address) = (self.clone(), id.to_owned(), point.clone(), address.clone());
+            making.spawn(async move { service.copy(&id, number, &point, &address).await });
         }
         while let Some(made) = making.join_next().await {
             made??;
@@ -306,7 +334,13 @@ impl Service {
     }
 
     /// Makes one copy of the machine, and watches it from then on.
-    async fn copy(self: Arc<Self>, id: &str, number: u32, point: &virtax::Point) -> Result<(), Failure> {
+    async fn copy(
+        self: Arc<Self>,
+        id: &str,
+        number: u32,
+        point: &virtax::Point,
+        program: &str,
+    ) -> Result<(), Failure> {
         let name = format!("braid-{number}-{}", &id[..8]);
         let mut boot = None;
         let mut devices = Vec::new();
@@ -329,7 +363,14 @@ impl Service {
             }
         }
         let boot = boot.ok_or("the machine has no boot disk")?;
-        let mut asked = self.client.machines().create_from_point(&point.id, &boot).name(&name).label(LABEL, id);
+        let mut asked = self
+            .client
+            .machines()
+            .create_from_point(&point.id, &boot)
+            .name(&name)
+            .label(LABEL, id)
+            .label(NUMBER, number.to_string())
+            .label(PROGRAM, program);
         for device in devices {
             asked = match device {
                 Device::Net(net) => asked.net(net),
@@ -337,7 +378,7 @@ impl Service {
             };
         }
         let machine = asked.await?.id;
-        // Before it runs, so that it hears its number the first time it asks.
+        // Known at once, so that it is removed whatever happens next.
         let known = self
             .forks()
             .get_mut(id)
