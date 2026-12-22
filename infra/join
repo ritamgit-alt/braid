@@ -20,6 +20,7 @@ say)
     wg genkey > ~/link-key
     [ -f ~/.ssh/id_ed25519 ] || { mkdir -p ~/.ssh && ssh-keygen -q -t ed25519 -N '' -C braid -f ~/.ssh/id_ed25519; }
     region=$(curl -fsS -m 5 -H Metadata:true 'http://169.254.169.254/metadata/instance/compute/location?api-version=2021-02-01&format=text' || echo unknown)
+    region=${region,,}
     mapfile -t seen < <(infra/link seen $port)
     [ "${seen[0]}" = "${seen[1]:-}" ] || echo "the port changes with whom it sends to: ${seen[*]}" >&2
     echo "$region ${seen[0]} $(wg pubkey < ~/link-key) $(cut -d' ' -f1,2 ~/.ssh/id_ed25519.pub)" > here
@@ -40,7 +41,9 @@ meet)
 
     sudo modprobe wireguard
     sudo ip link add wg0 type wireguard
-    sudo wg set wg0 listen-port $port private-key ~/link-key
+    # Ubuntu lets wg read keys only here.
+    sudo install -m 600 ~/link-key /etc/wireguard/link-key
+    sudo wg set wg0 listen-port $port private-key /etc/wireguard/link-key
     sudo ip address add "$net.$((10 + me))/24" dev wg0
     sudo ip link set wg0 mtu 1420 up
     for i in "${!all[@]}"; do
