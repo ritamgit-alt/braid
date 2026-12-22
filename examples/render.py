@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import braid
 
 BOUNCES = 6
+AT_ONCE = 64  # samples, so that more of them take more time but not more memory
 
 
 def scene():
@@ -48,8 +49,19 @@ def unit(a):
 
 def draw(row, width, height, samples, spheres):
     """One row of the picture, and how many rays it took. It depends on nothing but its number."""
+    mean, rays = np.zeros((width, 3)), 0
+    for turn, first in enumerate(range(0, samples, AT_ONCE)):
+        some = min(AT_ONCE, samples - first)
+        random = np.random.default_rng([7, row, turn] if turn else [7, row])
+        light, count = follow(random, row, width, height, some, spheres)
+        mean += light * (some / samples)
+        rays += count
+    return (255 * (mean / (mean + 0.6) * 1.25).clip(0, 1) ** (1 / 1.8) + 0.5).astype(np.uint8), rays
+
+
+def follow(random, row, width, height, samples, spheres):
+    """The light that comes to each point of a row, as the mean of so many samples."""
     centers, radii, colors, rough = spheres
-    random = np.random.default_rng([7, row])
     n = width * samples
     x = (np.repeat(np.arange(width), samples) + random.random(n)) / width * 2 - 1
     y = 1 - (row + random.random(n)) / height * 2
@@ -83,8 +95,7 @@ def draw(row, width, height, samples, spheres):
         mirror = way - 2 * dot(way, out)[:, None] * out + rough[hit, None] * spread
         way = unit(np.where((rough[hit] > 1)[:, None], out + spread * 0.999, mirror))
         power[alive] *= colors[hit]
-    mean = light.reshape(width, samples, 3).mean(1)
-    return (255 * (mean / (mean + 0.6) * 1.25).clip(0, 1) ** (1 / 1.8) + 0.5).astype(np.uint8), rays
+    return light.reshape(width, samples, 3).mean(1), rays
 
 
 def save(path, picture):
