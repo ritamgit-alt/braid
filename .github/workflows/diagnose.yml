@@ -6,43 +6,37 @@ permissions:
   contents: read
 jobs:
   boot:
+    strategy:
+      fail-fast: false
+      matrix:
+        threads: ["", "8"]
     runs-on: ubuntu-26.04
     timeout-minutes: 7
     steps:
       - uses: actions/checkout@v4
+      - if: matrix.threads
+        run: sudo systemctl set-environment TOKIO_WORKER_THREADS=${{ matrix.threads }}
       - run: infra/up
-      - name: Read what a machine says while it boots
+      - name: Boot a machine and look at its disk
         run: |
           . ~/virtax/env
           echo "::add-mask::$VIRTAX_API_KEY"
           set +e
-          cat > said.py <<'P'
-          import sys
-          data, at, out = open(sys.argv[1], "rb").read(), 0, b""
-          while at + 5 <= len(data):
-              size = int.from_bytes(data[at + 1 : at + 5], "big")
-              body, at, spot, shift, length = data[at + 5 : at + 5 + size], at + 5 + size, 1, 0, 0
-              if body[:1] != b"\x0a":
-                  continue
-              while True:
-                  length |= (body[spot] & 127) << shift
-                  shift, spot = shift + 7, spot + 1
-                  if body[spot - 1] < 128:
-                      break
-              out += body[spot : spot + length]
-          print(out.decode(errors="replace"))
-          P
           net=$(vx network create --name try --json | jq -r .id)
           boot=$(vx disk from-image docker.io/library/busybox:1.37 --name boot --json | jq -r .id)
           vx disk wait "$boot" > /dev/null 2>&1
-          printf '\0\0\0\0\0' > empty
-          for it in $(sudo find /run/virtax/vmm -name '*.sock'); do
-            sudo timeout 75 curl -sN --http2-prior-knowledge --unix-socket "$it" -H 'content-type: application/grpc' -H 'te: trailers' \
-              --data-binary @empty http://localhost/virtax.vmm.Vmm/Console > "heard-$(basename "$it")" &
-          done
-          sleep 0.5
+          start=$(date +%s%3N)
           machine=$(vx machine create "$boot" --name try --cpus 1 --memory 512M --net "eth0=$net" --json -- sleep 86400 | jq -r .id)
-          timeout 65 vx machine wait "$machine" running > /dev/null 2>&1; echo "waited: $?"
-          for it in heard-*; do echo "== $it"; python3 said.py "$it" | sed 's/\x1b\[[0-9;]*m//g'; done
-          echo "== clocks"; cat /sys/devices/system/clocksource/clocksource0/{current,available}_clocksource; date -u
-          vx machine get "$machine"
+          timeout 15 vx machine wait "$machine" running > /dev/null 2>&1
+          ended=$?
+          echo "== threads '${{ matrix.threads }}': $([ $ended = 0 ] && echo RUNS || echo STUCK) after $(($(date +%s%3N) - start)) ms"
+          for name in storage worker vmm; do for pid in $(pgrep -x "virtax-$name"); do
+            echo "-- $name $pid: $(ls /proc/$pid/task | wc -l) threads, $(cat /proc/$pid/task/*/comm | grep -c tokio) of Tokio; $(sudo cat /proc/$pid/environ | tr '\0' '\n' | grep TOKIO)"
+          done; done
+          echo "== the storage server's threads"
+          for pid in $(pgrep -x virtax-storage); do for task in $(ls /proc/$pid/task); do echo "$(cat /proc/$pid/task/$task/comm): $(sudo head -5 /proc/$pid/task/$task/stack | sed 's/\[<0>\] //; s/+.*//' | tr '\n' ' ')"; done; done | sort | uniq -c
+          echo "== the storage server said"
+          sudo journalctl -u virtax-storage --no-pager -o cat | sed 's/\x1b\[[0-9;]*m//g' | tail -50 | cut -c1-420
+          echo "== the disks"; df -h / /var/lib/virtax; lsblk -o NAME,SIZE,ROTA,MODEL,PHY-SEC,LOG-SEC,FSTYPE; sudo losetup -a
+          [ $ended = 0 ] && vx machine exec --no-terminal "$machine" -- uname -a
+          exit 0
