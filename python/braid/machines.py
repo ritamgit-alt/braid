@@ -22,6 +22,13 @@ PORT = 7077
 PATIENCE = 60
 
 
+class NoAnswer(Error):
+    """Braid's service is not there, or this machine can't reach it."""
+
+    def __init__(self, why):
+        super().__init__(f"Braid's service at {SERVICE} does not answer: {why}")
+
+
 def _address():
     """This machine's address, as the service sees it. Nothing is sent."""
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as it:
@@ -40,11 +47,14 @@ class Machines:
         self.host = "127.0.0.1"
         self._forked = False
 
-    def _ask(self, what, more="", seconds=0.1):
+    def _talk(self, line, seconds):
         with socket.create_connection((SERVICE, PORT), timeout=seconds) as it:
-            it.sendall(f"{what} {self._id} {more}".strip().encode() + b"\n")
+            it.sendall(line.encode())
             with it.makefile() as answers:
-                answer = answers.readline()
+                return answers.readline()
+
+    def _ask(self, what, more="", seconds=0.1):
+        answer = self._talk(f"{what} {self._id} {more}".strip() + "\n", seconds)
         if not answer.endswith("\n"):
             raise OSError("the answer was cut short")
         word, _, rest = answer.strip().partition(" ")
@@ -60,7 +70,7 @@ class Machines:
             except OSError as error:
                 last, seconds = error, min(2 * seconds, 2)
                 time.sleep(0.01)
-        raise Error(f"Braid's service at {SERVICE} does not answer: {last}")
+        raise NoAnswer(last)
 
     def fork(self, copies):
         """Returns 0 in the program itself, and in each copy its number, from 1."""
@@ -81,6 +91,8 @@ class Machines:
         # which is fine: a fork is asked for once, however often it is said.
         try:
             self._insist("fork", copies)
+        except NoAnswer:
+            raise
         except Error as error:
             # A copy that wakes in the middle of this is told that copies can't fork. It is one.
             said = error
@@ -96,7 +108,7 @@ class Machines:
             except OSError as error:
                 word, seconds = "", min(1.5 * seconds, 2)
                 if time.monotonic() > until:
-                    raise Error(f"Braid's service at {SERVICE} does not answer: {error}") from None
+                    raise NoAnswer(error) from None
             if word == "you":
                 number, self.host = rest.split(" ")
                 return int(number)

@@ -1,0 +1,130 @@
+"""A program that is frozen at every moment at which virtax could freeze it.
+
+Here the copies are processes, and a stand-in plays `braidd`: it says "wait" until the freeze, and
+after that tells each machine who it is. What a copy had under way when it was frozen gets no answer.
+"""
+
+import os
+import socket
+import socketserver
+import threading
+import time
+import unittest
+import warnings
+
+from common import Case
+
+import braid
+from braid.machines import Machines
+
+
+class Service(socketserver.ThreadingTCPServer):
+    daemon_threads = allow_reuse_address = True
+
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), None)
+        self.id, self.frozen, self.said = None, False, []
+        threading.Thread(target=self.serve_forever, args=(0.01,), daemon=True).start()
+
+    def finish_request(self, request, _):
+        # The real one learns from the worker which machine calls.
+        machine, what, id, *more = request.makefile().readline().split()
+        self.said.append((machine, what))
+        answer = "no there is no such fork"
+        if what == "fork":
+            if machine != "0":
+                answer = "no this ID is taken"
+            else:
+                self.id, answer = id, "ok"
+        elif id == self.id:
+            answer = f"you {machine} 10.0.0.1" if self.frozen else "wait"
+        request.sendall(f"{answer}\n".encode())
+
+
+class Frozen(Machines):
+    """Is frozen `after` as many steps as it says, counted from when it was asked to fork."""
+
+    def __init__(self, service, after):
+        super().__init__()
+        self.service, self.after, self.machine = service, after, 0
+        self.pipe = os.pipe()
+
+    def _step(self):
+        if self.service.id is None or self.machine or self.service.frozen:
+            return
+        if self.after:
+            self.after -= 1
+            return
+        for number in range(1, 4):
+            if os.fork() == 0:
+                self.machine = number
+                self.after = -1
+                raise TimeoutError("this machine has another address now")
+        self.service.frozen = True
+
+    def _talk(self, line, seconds):
+        if not self.machine:
+            self._step()
+        with socket.create_connection(self.service.server_address, timeout=seconds) as it:
+            it.sendall(f"{self.machine} {line}".encode())
+            while what_was_asked(line) == "fork" and not self.machine and self.service.id is None:
+                pass
+            if not self.machine:
+                self._step()
+            answer = it.makefile().readline()
+        if not self.machine:
+            self._step()
+        return answer
+
+
+def what_was_asked(line):
+    return line.split()[0]
+
+
+class Freezes(Case):
+    def test_every_copy_finds_out_who_it_is_whenever_it_was_frozen(self):
+        # The stand-in's threads stay behind in the program, and the copies don't use them.
+        warnings.simplefilter("ignore", DeprecationWarning)
+        for after in range(12):
+            with self.subTest(after=after), Service() as service:
+                home = Frozen(service, after)
+                try:
+                    number = home.fork(4)
+                except BaseException:
+                    if home.machine:
+                        os._exit(1)
+                    raise
+                if home.machine:
+                    os._exit(0 if (number, home.host) == (home.machine, "10.0.0.1") else 2)
+                self.assertEqual((number, home.host), (0, "10.0.0.1"))
+                for _ in range(3):
+                    self.assertEqual(os.waitstatus_to_exitcode(os.wait()[1]), 0)
+                self.assertEqual({machine for machine, what in service.said if what == "who"}, {"0", "1", "2", "3"})
+                service.shutdown()
+
+    def test_it_says_so_when_there_is_no_service(self):
+        with socket.socket() as taken:
+            taken.bind(("127.0.0.1", 0))
+
+            class Nobody(Machines):
+                def _talk(self, line, seconds):
+                    socket.create_connection(taken.getsockname(), timeout=seconds)
+
+            with self.assertRaisesRegex(braid.Error, "does not answer"):
+                start = time.monotonic()
+                try:
+                    Nobody()._fork(2)
+                finally:
+                    self.assertLess(time.monotonic() - start, 15)
+
+    def test_what_the_service_refuses_is_said(self):
+        class Refuses(Machines):
+            def _talk(self, line, seconds):
+                return "no a copy can't fork\n" if line.startswith("fork") else "no there is no such fork\n"
+
+        with self.assertRaisesRegex(braid.Error, "a copy can't fork"):
+            Refuses()._fork(2)
+
+
+if __name__ == "__main__":
+    unittest.main()
