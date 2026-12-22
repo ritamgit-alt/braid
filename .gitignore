@@ -1,0 +1,4 @@
+target/
+__pycache__/
+python/braid/libbraid.*
+examples/*.png

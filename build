@@ -1,0 +1,8 @@
+#!/bin/sh
+# Builds the library and puts it where the Python package looks for it.
+set -e
+cd "$(dirname "$0")"
+cargo build --release --offline
+for library in target/release/libbraid.so target/release/libbraid.dylib; do
+    if [ -f "$library" ]; then cp "$library" python/braid/; fi
+done

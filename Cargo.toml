@@ -1,0 +1,14 @@
+[package]
+name = "braid"
+version = "0.1.0"
+edition = "2021"
+description = "Fork a running program into many virtax machines, and merge their memory back into it."
+publish = false
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+
+[profile.test]
+opt-level = 2

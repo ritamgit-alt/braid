@@ -1,0 +1,23 @@
+name: check
+on: push
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - run: uname -r; getconf PAGESIZE; rustc --version; python3 --version
+      - run: cargo test --offline --no-fail-fast
+      - run: ./build
+      - run: python3 -m venv /tmp/python && /tmp/python/bin/pip install --quiet numpy
+      - run: cd python/tests && /tmp/python/bin/python -m unittest -v
+      - run: |
+          for copies in 1 2 4; do /tmp/python/bin/python examples/render.py --copies $copies --width 320 --height 180; done | tee pictures
+          test "$(awk '{print $NF}' pictures | sort -u | wc -l)" = 1
+      - run: cargo clippy --offline --all-targets -- -D warnings
+        if: always()
