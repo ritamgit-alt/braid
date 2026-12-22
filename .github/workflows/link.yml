@@ -1,0 +1,36 @@
+name: link
+on:
+  push:
+    paths: [.github/workflows/link.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  server:
+    strategy:
+      fail-fast: false
+      matrix:
+        number: [0, 1, 2, 3]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          infra/link seen 51820 | tee seen
+          tail -1 seen > here
+          uname -r; ip -brief address; nproc; df -h / | tail -1
+          sudo modprobe wireguard && echo "wireguard is there"
+          for it in nvmet nvmet-tcp nvme-tcp; do sudo modprobe $it && echo "$it is there" || true; done
+          curl -s -m 5 -H Metadata:true 'http://169.254.169.254/metadata/instance/compute/location?api-version=2021-02-01&format=text' || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: here-${{ matrix.number }}
+          path: here
+      - run: |
+          for n in 0 1 2 3; do
+              [ $n = ${{ matrix.number }} ] || until gh run download ${{ github.run_id }} -n here-$n -D peer-$n 2> /dev/null; do sleep 2; done
+          done
+          grep . peer-*/here
+          infra/link hold 51820 $(cat peer-*/here)
