@@ -6,55 +6,43 @@ permissions:
   contents: read
 jobs:
   boot:
-    strategy:
-      fail-fast: false
-      matrix:
-        umask: ["077", "022"]
     runs-on: ubuntu-26.04
-    timeout-minutes: 8
+    timeout-minutes: 7
     steps:
       - uses: actions/checkout@v4
-      - run: UMASK=${{ matrix.umask }} infra/up
-      - name: Look at a machine while it boots
+      - run: infra/up
+      - name: Read what a machine says while it boots
         run: |
           . ~/virtax/env
           echo "::add-mask::$VIRTAX_API_KEY"
           set +e
-          lscpu | grep -E 'Model name|^CPU\(s\)'; free -m
+          cat > said.py <<'P'
+          import sys
+          data, at, out = open(sys.argv[1], "rb").read(), 0, b""
+          while at + 5 <= len(data):
+              size = int.from_bytes(data[at + 1 : at + 5], "big")
+              body, at, spot, shift, length = data[at + 5 : at + 5 + size], at + 5 + size, 1, 0, 0
+              if body[:1] != b"\x0a":
+                  continue
+              while True:
+                  length |= (body[spot] & 127) << shift
+                  shift, spot = shift + 7, spot + 1
+                  if body[spot - 1] < 128:
+                      break
+              out += body[spot : spot + length]
+          print(out.decode(errors="replace"))
+          P
           net=$(vx network create --name try --json | jq -r .id)
           boot=$(vx disk from-image docker.io/library/busybox:1.37 --name boot --json | jq -r .id)
           vx disk wait "$boot" > /dev/null 2>&1
           printf '\0\0\0\0\0' > empty
-          listen() {
-            for it in $(sudo find /run/virtax -name '*.sock' -path '*vmm*'); do
-              name=$(basename "$it"); [ -e "heard-$name" ] && continue
-              touch "heard-$name"
-              sudo timeout 50 curl -sN --http2-prior-knowledge --unix-socket "$it" -H 'content-type: application/grpc' -H 'te: trailers' \
-                --data-binary @empty http://localhost/virtax.vmm.Vmm/Console >> "heard-$name" 2>> "heard-$name" &
-            done
-          }
-          echo "== sockets before"; sudo find /run/virtax -name '*.sock'
-          listen
-          start=$(date +%s%3N)
+          for it in $(sudo find /run/virtax/vmm -name '*.sock'); do
+            sudo timeout 75 curl -sN --http2-prior-knowledge --unix-socket "$it" -H 'content-type: application/grpc' -H 'te: trailers' \
+              --data-binary @empty http://localhost/virtax.vmm.Vmm/Console > "heard-$(basename "$it")" &
+          done
+          sleep 0.5
           machine=$(vx machine create "$boot" --name try --cpus 1 --memory 512M --net "eth0=$net" --json -- sleep 86400 | jq -r .id)
-          for _ in $(seq 20); do listen; sleep 0.1; done
-          timeout 25 vx machine wait "$machine" running > /dev/null 2>&1
-          ended=$?
-          echo "== umask ${{ matrix.umask }}: $([ $ended = 0 ] && echo runs || echo STUCK) after $(($(date +%s%3N) - start)) ms"
-          echo "== its boot messages"; for it in heard-*; do echo "-- $it $(stat -c %s "$it")"; strings -n 3 "$it" | tail -80; done
-          echo "== its threads"
-          top -H -b -n 2 -d 2 -w 160 | awk '/^top/ {n++} n == 2' | head -25
-          for pid in $(pgrep -f vmm); do echo "-- $pid $(tr '\0' ' ' < /proc/$pid/cmdline | cut -c1-150)"; for task in $(sudo ls /proc/$pid/task); do echo "$(cat /proc/$pid/task/$task/comm): $(sudo head -4 /proc/$pid/task/$task/stack | sed 's/\[<0>\] //; s/+.*//' | tr '\n' ' ')"; done; done
-          echo "== why it leaves the processor, over 2 s"
-          sudo bash -c '
-            cd /sys/kernel/tracing && echo 20000 > buffer_size_kb
-            echo 1 > events/kvm/kvm_exit/enable; echo 1 > events/kvm/kvm_page_fault/enable; sleep 2; echo 0 > events/kvm/enable
-            cat trace' > trace
-          grep -c kvm_exit trace
-          grep kvm_exit trace | sed -E 's/.*reason ([A-Za-z0-9_]+).*/\1/' | sort | uniq -c | sort -rn | head -12
-          grep kvm_exit trace | sed -E 's/.*reason ([A-Za-z0-9_]+) rip (0x[0-9a-f]+).*/\1 \2/' | sort | uniq -c | sort -rn | head -20
-          grep -v '^#' trace | tail -12 | cut -c1-220
-          echo "== the worker said"
-          sudo journalctl -u virtax-worker --no-pager -o cat | sed 's/\x1b\[[0-9;]*m//g' | tail -60 | cut -c1-330
-          sudo dmesg | tail -15
-          free -m; cat /proc/pressure/*; sudo find /var/lib/virtax/worker -maxdepth 3 | head -30 | xargs sudo ls -ld
+          timeout 65 vx machine wait "$machine" running > /dev/null 2>&1; echo "waited: $?"
+          for it in heard-*; do echo "== $it"; python3 said.py "$it" | sed 's/\x1b\[[0-9;]*m//g'; done
+          echo "== clocks"; cat /sys/devices/system/clocksource/clocksource0/{current,available}_clocksource; date -u
+          vx machine get "$machine"
