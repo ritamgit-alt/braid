@@ -101,6 +101,8 @@ jobs:
         run: |
           . ~/virtax/env
           ROUNDS=2 infra/test-speed
+          echo '== a longer job'
+          SECONDS_ALONE=180 ROUNDS=1 infra/test-speed
       - if: always() && steps.met.outputs.role == 'control'
         env:
           WORKERS: ${{ steps.met.outputs.workers }}

@@ -2,7 +2,7 @@
 # Forks a machine from inside itself, FORKS times into COPIES, and draws a picture in several machines.
 # Afterwards nothing may be left behind. FULL=1 is for a pool that is too small for this: then a fork has
 # to be refused, and nothing may be left either. In a cluster of several workers, copies have to run on
-# all of them.
+# all those that the program is not on.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 forks=${FORKS:-100} copies=${COPIES:-4}
@@ -64,7 +64,8 @@ others=$(wc -w <<< "${WORKERS:-here}")
 [ "$most" -le $((1 + 2 * (copies - 1) + others - 1)) ]
 echo "where the copies ran, by how often they were seen there:"
 sort /tmp/where | uniq -c
-if [ -n "${WORKERS:-}" ]; then [ "$(sort -u /tmp/where | wc -l)" = "$(wc -w <<< "$WORKERS")" ]; fi
+home=$(vx machine get "$machine" --json | jq -r .on)
+[ "$(grep -vxF "$home" /tmp/where | sort -u | wc -l)" -eq $((others - 1)) ]
 
 if [ -z "${FULL:-}" ]; then
     echo "== a picture"

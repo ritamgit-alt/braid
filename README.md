@@ -77,6 +77,12 @@ All of this was made during the hackathon.
 - **A program that forks without a break waits longer now and then.** Each fork also freezes the
   program's memory, and virtax can merge those layers only while no copy uses them. At 64 layers it has
   to. On the small test servers the 64th fork took 4 to 5 seconds, and most took about 1.
+- **With several workers, one finished copy stays on each of the others for up to 30 seconds**, paused. A
+  worker drops the memory of a machine that is gone and would fetch all of it again for the next fork.
+  This way only what the program wrote since has to travel. Each such copy takes its share of the worker's
+  memory in virtax's count, as any machine does.
+- **The workers need processors of the same kind.** A copy goes on in the middle of a program that knows
+  which instructions its processor has, and virtax starts it only where they all are.
 
 ## Tests
 
