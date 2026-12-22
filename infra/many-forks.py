@@ -31,6 +31,8 @@ for turn in range(forks):
     here = {bytes(name).rstrip(b"\0") for name in names}
     assert len(here) == copies, f"fork {turn}: {here} are not {copies} machines"
     all_names |= here
+    if turn % 10 == 9:
+        print(f"{turn + 1} forks, the last in {1000 * times[-1][-1]:.0f} ms", flush=True)
 assert len(all_names) == forks * (copies - 1) + 1, "a copy came twice"
 print(f"{forks} forks of {copies}: every number once each time, in {len(all_names)} machines")
 for what, of in (("the program went on after", 0), ("the last copy went on after", -2), ("all was merged after", -1)):

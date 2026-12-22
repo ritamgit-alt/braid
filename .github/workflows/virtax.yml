@@ -30,21 +30,29 @@ jobs:
 
   fork:
     runs-on: ubuntu-26.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: built
         with:
           path: |
             ~/.cargo/registry
             braidd/target
-          key: fork-${{ hashFiles('braidd/Cargo.lock') }}
+          key: fork-static-${{ hashFiles('braidd/Cargo.lock') }}
       - name: Make room, and build the library with the oldest Rust it supports
         run: |
           .github/make-room &
           docker run --rm -u "$(id -u)" -e HOME=/tmp -v "$PWD:/braid" -w /braid rust:1.71-slim-bookworm ./build
           (cd braidd && cargo build --release --target x86_64-unknown-linux-gnu)
           wait $!
+      - if: steps.built.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            braidd/target
+          key: ${{ steps.built.outputs.cache-primary-key }}
       - run: infra/up-braid
       - run: |
           . ~/virtax/env

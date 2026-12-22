@@ -25,7 +25,8 @@ digest=$(docker inspect 127.0.0.1:5000/braidd --format '{{index .RepoDigests 0}}
 infra/up
 . ~/virtax/env
 store=$(vx secret store list --json | jq -r '.stores[] | select(.name == "braid") | .id')
-[ -n "$store" ] || store=$(vx secret store create --name braid --secret "api-key=$HOME/virtax/.virtax-state/api-key" --json | jq -r .id)
+# The key's file ends in a line break, which virtax's client takes for a part of the key and refuses.
+[ -n "$store" ] || store=$(printf %s "$VIRTAX_API_KEY" | vx secret store create --name braid --secret api-key=- --json | jq -r .id)
 vx registry-credential list --json | jq -e --arg it "$bridge:5000" '.credentials[] | select(.registry == $it)' > /dev/null ||
     echo -n none | vx registry-credential create "$bridge:5000" --username none --password-stdin > /dev/null
 
