@@ -125,6 +125,14 @@ class Freezes(Case):
         with self.assertRaisesRegex(braid.Error, "a copy can't fork"):
             Refuses()._fork(2)
 
+    def test_why_a_fork_failed_is_said(self):
+        class Full(Machines):
+            def _talk(self, line, seconds):
+                return "ok\n" if line.startswith("fork") else "no virtax's pool has no room for this fork\n"
+
+        with self.assertRaisesRegex(braid.Error, "no room for this fork"):
+            Full()._fork(2)
+
 
 if __name__ == "__main__":
     unittest.main()

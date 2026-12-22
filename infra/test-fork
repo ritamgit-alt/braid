@@ -1,6 +1,7 @@
 #!/bin/bash
 # Forks a machine from inside itself, FORKS times into COPIES, and draws a picture in several machines.
-# Afterwards nothing may be left behind.
+# Afterwards nothing may be left behind. ROOT=ro makes the program's disk read-only first. FULL=1 is for
+# a pool that is too small for this: then a fork has to be refused, and nothing may be left either.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 forks=${FORKS:-100} copies=${COPIES:-4}
@@ -27,22 +28,38 @@ in_it uname -r
 echo "== in this one machine, with processes as copies"
 in_it env BRAID_COPIES=processes python3 /braid/python/tests/test_use.py
 
+if [ "${ROOT:-rw}" = ro ]; then in_it mount -o remount,ro /; fi
+written() { in_it sh -c 'cat /sys/block/*/stat' | awk '{n += $7} END {print n / 2048}'; }
+before=$(written)
+
 echo "== $forks forks of $copies"
 while sleep 3; do
     echo "$(vx machine list --json | jq '.machines | length') machines, $(vx point list --json | jq '.points | length') points," \
-        "$(vx disk list --json | jq '.disks | length') disks, pool: $(vx cluster pool | sed -n 2p)"
+        "$(vx disk list --json | jq '.disks | length') disks, pool: $(vx cluster pool | sed -n 2p), the server: $(df -h --output=avail / | tail -1)"
 done > /tmp/there &
-in_it python3 /braid/infra/many-forks.py "$forks" "$copies"
+if [ -z "${FULL:-}" ]; then
+    in_it python3 /braid/infra/many-forks.py "$forks" "$copies"
+elif in_it python3 /braid/infra/many-forks.py "$forks" "$copies" > /tmp/full 2>&1; then
+    echo "the pool was never full" && exit 1
+else
+    cat /tmp/full && grep -q 'no room for this fork' /tmp/full
+fi
 kill $!
 # The program itself, and the copies of at most two forks: the one it makes and the one that goes.
+echo "the program's machine wrote $(awk "BEGIN {print $(written) - $before}") MiB to its disk in all forks together"
+echo "the layers of its disk, by how many pieces of 64 MiB each takes:"
+sudo virtax-control --config /etc/virtax/control.toml layers "$boot" |
+    awk '$2 == "frozen" || $2 == "live" {n[$2 " " $4]++} END {for (it in n) print "  " n[it] " " it}' | sort
 most=$(sort -n /tmp/there | tail -1 | cut -d' ' -f1)
 echo "at most $most machines at once"
 [ "$most" -le $((1 + 2 * (copies - 1))) ]
 
-echo "== a picture"
-in_it python3 /braid/examples/render.py --copies 1 --width 320 --height 180 | tee /tmp/one
-in_it python3 /braid/examples/render.py --copies "$copies" --width 320 --height 180 | tee /tmp/many
-[ "$(awk '{print $NF}' /tmp/one)" = "$(awk '{print $NF}' /tmp/many)" ]
+if [ -z "${FULL:-}" ]; then
+    echo "== a picture"
+    in_it python3 /braid/examples/render.py --copies 1 --width 320 --height 180 | tee /tmp/one
+    in_it python3 /braid/examples/render.py --copies "$copies" --width 320 --height 180 | tee /tmp/many
+    [ "$(awk '{print $NF}' /tmp/one)" = "$(awk '{print $NF}' /tmp/many)" ]
+fi
 
 echo "== left behind"
 for _ in $(seq 60); do

@@ -37,6 +37,9 @@ const MOST_COPIES: u32 = 64;
 const AT_ONCE: usize = 2;
 /// A fork that nobody ended is removed after this long.
 const LONGEST: Duration = Duration::from_secs(60 * 60);
+/// What a machine's disk may take of the pool at a fork. virtax hands the pool out in pieces of 64 MiB,
+/// and a disk's layer takes one for its index and one for what was written.
+const PIECES: u64 = 2 * (64 << 20);
 /// How long a copy may take to run once it is asked for.
 const START: Duration = Duration::from_secs(60);
 /// What the machines and disks of a fork are labelled with. The value is the fork's ID.
@@ -243,12 +246,36 @@ impl Service {
         Ok("ok".into())
     }
 
+    /// Refuses a fork that the pool may have no room for. Without room machines don't fail: their
+    /// writes wait, and then nothing ends any more, not even the removal of what takes the room.
+    ///
+    /// A program that forks often gets here by itself. Each fork freezes a layer of the program's own
+    /// disk, and virtax keeps those for as long as the disk exists.
+    async fn has_room(&self, copies: u32) -> Result<(), Failure> {
+        let pool = self.client.pool().await?;
+        let size: u64 = pool.volumes.iter().map(|volume| volume.size.get()).sum();
+        let used: u64 = pool.volumes.iter().map(|volume| volume.used.get()).sum();
+        let kept = pool.reserve.get();
+        let need = u64::from(copies) * PIECES;
+        if size.saturating_sub(used).saturating_sub(kept) < need {
+            let mib = |bytes: u64| bytes >> 20;
+            return Err(format!(
+                "virtax's pool has no room for this fork: {} of {} MiB are used, virtax keeps {} MiB free, and \
+                 the fork may take {} MiB",
+                mib(used), mib(size), mib(kept), mib(need)
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     async fn make(self: Arc<Self>, id: &str, copies: u32) -> Result<(), Failure> {
         let ended = || Failure::from("the fork was ended");
         let parent = self.forks().get(id).ok_or_else(ended)?.parent.clone();
         let rooms = self.rooms().entry(parent.clone()).or_insert_with(|| Arc::new(Semaphore::new(AT_ONCE))).clone();
         let room = rooms.acquire_owned().await?;
         self.forks().get_mut(id).ok_or_else(ended)?.room = Some(room);
+        self.has_room(copies).await?;
         let start = Instant::now();
         let point = self.client.machine(&parent).capture().name(format!("braid {id}")).label(LABEL, id).await?;
         // Known at once, so that it is removed whatever happens next.

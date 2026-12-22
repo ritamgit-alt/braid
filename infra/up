@@ -7,6 +7,8 @@
 # that are thrown away: it lets this user SSH to itself, and opens the firewall for forwarding.
 # The steps are those of https://docs.virtax.dev/setup/install/one-server.md
 # MORE is text to add to the cluster's file, such as a host service.
+# POOL is the size of the storage that all disks and saved memory share. Its file takes only what is
+# written to it, so it may be larger than the server's disk. FILLED is how much of it that may become.
 set -euo pipefail
 
 version=${VIRTAX_VERSION:-0.1.18}
@@ -17,11 +19,11 @@ ls -l /dev/kvm
 
 # virtax keeps 20 GiB of this disk free, or 2% if that is more, and starts to make room a little above
 # that. Below it a machine's writes wait, so a machine never finishes starting, and nothing says why.
-pool=${POOL:-10GiB}
+pool=${POOL:-10GiB} filled=${FILLED:-${POOL:-10GiB}}
 read -r size free < <(df -B1 --output=size,avail /var/lib | tail -1)
 need=$((size / 50 > 20 << 30 ? size / 50 : 20 << 30))
 need=$((need + size / 32))
-[ -e /var/lib/virtax/pool.img ] || need=$((need + $(numfmt --from=iec-i --suffix=B "$pool" | tr -d B)))
+[ -e /var/lib/virtax/pool.img ] || need=$((need + $(numfmt --from=iec-i --suffix=B "$filled" | tr -d B)))
 if ((free < need)); then
     echo "virtax needs $((need >> 30)) GiB free here, and there are $((free >> 30)) GiB" >&2
     exit 1

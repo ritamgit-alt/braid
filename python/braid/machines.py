@@ -103,8 +103,8 @@ class Machines:
         while True:
             try:
                 word, rest = self._ask("who", seconds=seconds)
-            except Error:
-                raise said or Error("the machine could not be forked") from None
+            except Error as error:
+                raise said or error from None
             except OSError as error:
                 word, seconds = "", min(1.5 * seconds, 2)
                 if time.monotonic() > until:
