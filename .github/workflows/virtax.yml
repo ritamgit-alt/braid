@@ -33,10 +33,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { pool: 64GiB, root: rw }
-          - { pool: 64GiB, root: ro }
+          - { pool: 64GiB }
           # Too small for 100 forks: here Braid has to refuse one in time, and still clean up.
-          - { pool: 10GiB, root: rw, full: 1 }
+          - { pool: 10GiB, full: 1 }
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
@@ -65,6 +64,6 @@ jobs:
       - run: |
           . ~/virtax/env
           echo "::add-mask::$VIRTAX_API_KEY"
-          ROOT=${{ matrix.root }} FULL=${{ matrix.full }} infra/test-fork
+          FULL=${{ matrix.full }} infra/test-fork
       - if: failure()
         run: sudo journalctl -u 'virtax-*' -n 150 --no-pager

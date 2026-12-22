@@ -15,9 +15,9 @@ with braid.fork(8) as me:
 There is no job to define, nothing to pickle and no data to send out: every copy already has all of
 the program's memory, because it is the program.
 
-**Where this stands (22 December 2026): the copies are still processes on one computer.** The aim is
-that they are virtax machines. The memory, merging and sending below don't know the difference, but
-nothing here has run on virtax or on Linux yet.
+**Where this stands (22 December 2026): each copy can be a virtax machine of its own**, forked from the
+one the program runs in. The tests do it on a virtax cluster of one server. Several servers are next.
+Without virtax the copies are processes on one computer, and the rest works the same.
 
 ## Run it
 
@@ -69,6 +69,13 @@ All of this was made during the hackathon.
   copies.
 - A copy can't fork again. At most 64 copies.
 - Arrays are not freed before the program ends. A page that was written takes its memory twice.
+- **On virtax, every fork leaves about 64 MiB in the pool until the program's own disk is removed.** A
+  fork freezes a layer of that disk. virtax keeps the layer, doesn't merge it with others, and hands
+  out room in pieces of that size. After 100 forks there were 100 layers more, whether the program had
+  written to its disk or not. Braid refuses a fork that the pool may have no room for, and says so.
+- **A program that forks without a break waits longer now and then.** Each fork also freezes the
+  program's memory, and virtax can merge those layers only while no copy uses them. At 64 layers it has
+  to. On the small test server the 64th fork took about 5 seconds, and the others about 1.
 
 ## Tests
 
