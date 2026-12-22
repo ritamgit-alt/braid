@@ -9,8 +9,9 @@
 # The steps are those of https://docs.virtax.dev/setup/install/one-server.md
 #
 # With WORKERS, the addresses of other servers, those are the workers and this server only controls
-# them. This user has to reach them by SSH, and BUCKET is the Google Cloud bucket they keep all disks
-# and saved memory in: https://docs.virtax.dev/setup/install/google-cloud.md
+# them. This user has to reach them by SSH. They keep all disks and saved memory in BUCKET, a bucket of
+# Google Cloud's as in https://docs.virtax.dev/setup/install/google-cloud.md, or without it in what
+# infra/pool serves here. AT is this server's address for them, if it is not the one of its default route.
 #
 # MORE is text to add to the cluster's file, such as a host service.
 # POOL is the size of the storage that all disks and saved memory share. Its file takes only what is
@@ -50,6 +51,7 @@ if [ ! -x vx ]; then
 fi
 
 read -r card address < <(ip -json route get 1.1.1.1 | jq -r '.[0] | "\(.dev) \(.prefsrc)"')
+address=${AT:-$address}
 
 # The installer reaches every node by SSH, also this one.
 [ -f ~/.ssh/id_ed25519 ] || ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519
@@ -60,22 +62,39 @@ for at in "$address" ${WORKERS:-}; do
 done
 
 if [ -n "${WORKERS:-}" ]; then
-    # A new cluster takes a new place in the bucket, as it knows nothing of what is in an old one.
-    [ -f prefix ] || echo "braid/$(date +%s)" > prefix
-    nodes="
+    if [ -n "${BUCKET:-}" ]; then
+        # A new cluster takes a new place in the bucket, as it knows nothing of what is in an old one.
+        [ -f prefix ] || echo "braid/$(date +%s)" > prefix
+        nodes="
 [cluster.worker.storage.pools.shared]
 store = \"gcs\"
 bucket = \"$BUCKET\"
 prefix = \"$(cat prefix)\"
 size = \"1TiB\"
 "
+    else
+        nodes="
+[cluster.worker.storage.target]
+paths = [\"$address:4420\"]
+subsystem = \"nqn.2026-12.dev.braid:pool\"
+
+[cluster.worker.storage.pools.shared]
+nguid = \"$(uuidgen --md5 --namespace @dns --name braid-pool)\"
+"
+    fi
     number=0
     for at in $WORKERS; do
+        name=worker-$((number++))
         nodes+="
 [[worker]]
-name = \"worker-$((number++))\"
+name = \"$name\"
 ssh = \"$USER@$at\"
 at = \"$at\"
+"
+        [ -n "${BUCKET:-}" ] || nodes+="
+[worker.storage.target]
+host_nqn = \"nqn.2026-12.dev.braid:$name\"
+host_id = \"$(uuidgen --md5 --namespace @dns --name "braid-$name")\"
 "
     done
 else

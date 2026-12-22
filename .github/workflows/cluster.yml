@@ -1,0 +1,77 @@
+# A virtax cluster of several of GitHub's servers: one that controls it and holds the storage, and three
+# workers. More servers start than are needed, to get four that are close to each other.
+name: cluster
+on:
+  workflow_dispatch:
+  push:
+    paths: [infra/join, infra/link, infra/pool, infra/test-speed, .github/workflows/cluster.yml]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: cluster
+  cancel-in-progress: true
+env:
+  STARTED: 8
+jobs:
+  server:
+    strategy:
+      fail-fast: false
+      matrix:
+        number: [0, 1, 2, 3, 4, 5, 6, 7]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: infra/join say
+      - uses: actions/upload-artifact@v4
+        with:
+          name: said-${{ matrix.number }}
+          path: here
+      - name: Meet the others
+        id: met
+        timeout-minutes: 4
+        run: |
+          for n in $(seq 0 $((STARTED - 1))); do
+              until gh run download ${{ github.run_id }} -n said-$n -D said-$n 2> /dev/null; do sleep 2; done
+          done
+          infra/join meet 4 "$GITHUB_OUTPUT"
+
+      - if: steps.met.outputs.role == 'worker'
+        run: |
+          ls -l /dev/kvm
+          .github/make-room
+          infra/join stay
+
+      - if: steps.met.outputs.role == 'control'
+        env:
+          AT: ${{ steps.met.outputs.at }}
+          WORKERS: ${{ steps.met.outputs.workers }}
+        run: |
+          .github/make-room &
+          run=$(gh run list --workflow virtax.yml --branch virtax --status success --limit 1 --json databaseId -q '.[0].databaseId')
+          gh run download "$run" --name linux --dir linux
+          chmod +x linux/braidd && mv linux/libbraid.so python/braid/
+          wait $!
+          infra/pool
+          BRAIDD=linux/braidd infra/up-braid
+      - if: steps.met.outputs.role == 'control'
+        run: |
+          . ~/virtax/env
+          echo "::add-mask::$VIRTAX_API_KEY"
+          vx node list
+          FORKS=30 infra/test-fork
+      - if: steps.met.outputs.role == 'control'
+        run: |
+          . ~/virtax/env
+          ROUNDS=2 infra/test-speed
+      - if: always() && steps.met.outputs.role == 'control'
+        env:
+          WORKERS: ${{ steps.met.outputs.workers }}
+        run: |
+          [ ! -f ~/virtax/env ] || . ~/virtax/env
+          vx node list || true
+          ${{ job.status == 'success' }} || infra/on-workers sudo journalctl -u 'virtax-*' -n 60 --no-pager || true
+          infra/on-workers touch done || true

@@ -20,7 +20,7 @@ file "$braidd" | grep -q static
 # virtax takes a service's program from an image. This registry is on an address that only the cluster
 # reaches, and virtax takes from such an address only when it is given a sign-in for it.
 if [ -n "${WORKERS:-}" ]; then
-    from=$(ip -json route get 1.1.1.1 | jq -r '.[0].prefsrc')
+    from=${AT:-$(ip -json route get 1.1.1.1 | jq -r '.[0].prefsrc')}
 else
     from=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
 fi

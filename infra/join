@@ -1,0 +1,72 @@
+#!/bin/bash
+# Makes one network of servers of GitHub's that run jobs of the same workflow, each behind address
+# translation of its own. The network is WireGuard's; no other server is in between.
+#
+#     infra/join say            writes `here`: how the others reach this one, and its region
+#     infra/join meet NEED TELL   reads theirs from said-*/here, picks NEED of them, and links those
+#     infra/join stay           on a worker: waits until the control server is done with it, or gone
+#
+# `meet` prefers servers of one region, as a machine's memory goes between them. It adds to the file TELL
+# role=control, worker or none, at=this server's address, and workers=theirs. All servers read the same
+# and so pick the same.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+port=51820 net=10.90.0
+
+case $1 in
+say)
+    sudo apt-get install -y -qq wireguard-tools > /dev/null
+    umask 077
+    wg genkey > ~/link-key
+    [ -f ~/.ssh/id_ed25519 ] || { mkdir -p ~/.ssh && ssh-keygen -q -t ed25519 -N '' -C braid -f ~/.ssh/id_ed25519; }
+    region=$(curl -fsS -m 5 -H Metadata:true 'http://169.254.169.254/metadata/instance/compute/location?api-version=2021-02-01&format=text' || echo unknown)
+    mapfile -t seen < <(infra/link seen $port)
+    [ "${seen[0]}" = "${seen[1]:-}" ] || echo "the port changes with whom it sends to: ${seen[*]}" >&2
+    echo "$region ${seen[0]} $(wg pubkey < ~/link-key) $(cut -d' ' -f1,2 ~/.ssh/id_ed25519.pub)" > here
+    cut -d' ' -f1,2 here
+    ;;
+meet)
+    need=$2 tell=$3
+    # The regions with the most servers first.
+    mapfile -t all < <(cat said-*/here | awk '{n[$1]++; line[NR] = $0} END {for (i in line) {split(line[i], it, " "); print n[it[1]], line[i]}}' |
+        sort -k1,1nr -k2 | cut -d' ' -f2- | head -n "$need")
+    printf '%s\n' "${all[@]}" | cut -d' ' -f1,2
+    mine=$(wg pubkey < ~/link-key) me='' workers=()
+    for i in "${!all[@]}"; do
+        [ "$i" = 0 ] || workers+=("$net.$((10 + i))")
+        [ "$(cut -d' ' -f3 <<< "${all[i]}")" != "$mine" ] || me=$i
+    done
+    [ -n "$me" ] || { echo "this server is not needed"; echo role=none >> "$tell"; exit 0; }
+
+    sudo modprobe wireguard
+    sudo ip link add wg0 type wireguard
+    sudo wg set wg0 listen-port $port private-key ~/link-key
+    sudo ip address add "$net.$((10 + me))/24" dev wg0
+    sudo ip link set wg0 mtu 1420 up
+    for i in "${!all[@]}"; do
+        read -r _ where key login <<< "${all[i]}"
+        [ "$i" != "$me" ] || continue
+        sudo wg set wg0 peer "$key" endpoint "$where" allowed-ips "$net.$((10 + i))/32" persistent-keepalive 5
+        # The control server signs in to the workers.
+        [ "$i" != 0 ] || echo "$login" >> ~/.ssh/authorized_keys
+    done
+    for i in "${!all[@]}"; do
+        [ "$i" != "$me" ] || continue
+        for _ in $(seq 60); do ping -qc1 -W1 "$net.$((10 + i))" > /dev/null && break; done
+        echo "$net.$((10 + i)): $(ping -qc5 -i0.2 "$net.$((10 + i))" | tail -1)"
+    done
+    if [ "$me" = 0 ]; then role=control; else role=worker; fi
+    printf '%s\n' "role=$role" "at=$net.$((10 + me))" "workers=${workers[*]}" | tee -a "$tell"
+    ;;
+stay)
+    sudo iptables -P FORWARD ACCEPT
+    sudo sysctl -w net.ipv4.conf.all.rp_filter=2
+    sudo systemctl start ssh
+    lost=0
+    until [ -e ~/done ]; do
+        sleep 5
+        if ping -qc1 -W2 $net.10 > /dev/null; then lost=0; elif ((++lost > 12)); then echo "the control server is gone"; break; fi
+    done
+    uptime; free -m | sed -n 2p; df -h / | tail -1
+    ;;
+esac

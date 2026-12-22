@@ -1,0 +1,22 @@
+#!/bin/bash
+# Serves a file of this server as the storage that virtax's workers share, over NVMe and TCP at the
+# address AT. For tests: the file takes only what is written to it, and nothing guards who connects.
+set -euo pipefail
+file=${1:-/var/lib/braid-pool.img} size=${POOL:-256GiB}
+at=/sys/kernel/config/nvmet name=nqn.2026-12.dev.braid:pool
+sudo modprobe nvmet-tcp
+mountpoint -q /sys/kernel/config || sudo mount -t configfs none /sys/kernel/config
+sudo truncate -s "$(numfmt --from=iec-i --suffix=B "$size" | tr -d B)" "$file"
+device=$(sudo losetup --find --show "$file")
+sudo mkdir -p "$at/subsystems/$name/namespaces/1" "$at/ports/1"
+put() { echo -n "$2" | sudo tee "$at/$1" > /dev/null; }
+put "subsystems/$name/attr_allow_any_host" 1
+put "subsystems/$name/namespaces/1/device_path" "$device"
+put "subsystems/$name/namespaces/1/device_nguid" "$(uuidgen --md5 --namespace @dns --name braid-pool)"
+put "subsystems/$name/namespaces/1/enable" 1
+put ports/1/addr_trtype tcp
+put ports/1/addr_adrfam ipv4
+put ports/1/addr_traddr "$AT"
+put ports/1/addr_trsvcid 4420
+sudo ln -s "$at/subsystems/$name" "$at/ports/1/subsystems/$name"
+sudo ss -Hltn | grep -F "$AT:4420"
