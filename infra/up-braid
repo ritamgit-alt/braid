@@ -1,0 +1,45 @@
+#!/bin/bash
+# Makes this Linux server a virtax cluster of one node that has Braid's service:
+#
+#     infra/up-braid && . ~/virtax/env
+#
+# It needs what infra/up needs, and also docker and Rust.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+target=x86_64-unknown-linux-musl
+rustup target add $target
+(cd braidd && cargo build --release --target $target)
+
+# virtax takes a service's program from an image. This registry is on an address that only this
+# server has, and virtax takes from such an address only when it is given a sign-in for it.
+bridge=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
+docker inspect braid-registry > /dev/null 2>&1 ||
+    docker run -d --name braid-registry -p 127.0.0.1:5000:5000 -p "$bridge:5000:5000" registry:2
+printf 'FROM scratch\nCOPY braidd /braidd\nENTRYPOINT ["/braidd"]\n' |
+    docker build -q -t 127.0.0.1:5000/braidd -f - braidd/target/$target/release
+docker push -q 127.0.0.1:5000/braidd
+digest=$(docker inspect 127.0.0.1:5000/braidd --format '{{index .RepoDigests 0}}' | sed 's/.*@//')
+
+infra/up
+. ~/virtax/env
+store=$(vx secret store list --json | jq -r '.stores[] | select(.name == "braid") | .id')
+[ -n "$store" ] || store=$(vx secret store create --name braid --secret "api-key=$HOME/virtax/.virtax-state/api-key" --json | jq -r .id)
+vx registry-credential list --json | jq -e --arg it "$bridge:5000" '.credentials[] | select(.registry == $it)' > /dev/null ||
+    echo -n none | vx registry-credential create "$bridge:5000" --username none --password-stdin > /dev/null
+
+MORE="
+[[cluster.host_services]]
+name = \"braid\"
+at = \"169.254.70.77\"
+image = \"$bridge:5000/braidd@$digest\"
+variables = { VIRTAX_API = \"$VIRTAX_API\", VIRTAX_API_KEY = { store = \"$store\", name = \"api-key\" } }
+" infra/up
+vx host-service list
+for _ in $(seq 60); do
+    if sudo grep -q 'braidd listens' /var/lib/virtax/services/host/braid/log 2> /dev/null; then exit 0; fi
+    sleep 1
+done
+echo "Braid's service did not start" >&2
+sudo cat /var/lib/virtax/services/host/braid/log >&2 || true
+exit 1

@@ -12,8 +12,8 @@ import time
 class Processes:
     """The copies of one fork."""
 
-    #: Where the copies reach the program they came from.
-    host = "127.0.0.1"
+    #: Where the copies reach the program they came from, and where it listens for them.
+    host = listen = "127.0.0.1"
 
     def __init__(self):
         self._running = {}
@@ -34,6 +34,9 @@ class Processes:
             if os.waitpid(process, os.WNOHANG)[0]:
                 del self._running[number]
         return lambda number: number not in self._running
+
+    def leave(self):
+        """The last thing a copy does."""
 
     def stop(self, patience=0.0):
         """Ends the copies. They have `patience` seconds to end by themselves."""

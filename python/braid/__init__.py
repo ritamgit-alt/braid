@@ -21,7 +21,7 @@ import traceback
 import numpy
 
 from . import _native
-from .processes import Processes
+from .errors import Conflict, CopyFailed, CopyLost, Error
 
 __all__ = ["Conflict", "CopyFailed", "CopyLost", "Error", "array", "fork", "memory", "zeros"]
 
@@ -31,36 +31,6 @@ _REACH = 60
 
 _ELEMENTS = (1, 2, 4, 8, 16)
 _ONE, _SUM_WHOLE, _SUM_FLOAT = range(3)
-
-
-class Error(Exception):
-    """A fork that did not work out. Braid's arrays are as they were before it."""
-
-
-class Conflict(Error):
-    """Several copies changed one element of an array that does not add up."""
-
-    def __init__(self, array, index, copies):
-        self.array, self.index, self.copies = array, index, copies
-        place = ", ".join(map(str, index))
-        who = ", ".join(map(str, copies[:-1])) + f" and {copies[-1]}"
-        super().__init__(f"copies {who} all changed {array}[{place}]")
-
-
-class CopyFailed(Error):
-    """A copy raised an exception. Its traceback is in the message."""
-
-    def __init__(self, copy, message):
-        self.copy = copy
-        super().__init__(f"copy {copy} failed:\n{message}")
-
-
-class CopyLost(Error):
-    """A copy ended without a word, or took too long."""
-
-    def __init__(self, copy, why):
-        self.copy = copy
-        super().__init__(f"copy {copy} {why}")
 
 
 class _Memory:
@@ -79,6 +49,20 @@ class _Memory:
 
 _memory = None
 _forked = False
+
+
+def _home():
+    """What the copies are. BRAID_COPIES says: `machines` forked by virtax, or `processes` here."""
+    kind = os.environ.get("BRAID_COPIES", "processes")
+    if kind == "machines":
+        from .machines import Machines
+
+        return Machines()
+    if kind == "processes":
+        from .processes import Processes
+
+        return Processes()
+    raise Error(f"BRAID_COPIES is {kind}, and can be machines or processes")
 
 
 def memory(size):
@@ -169,11 +153,10 @@ class fork:
         if _memory is None:
             memory(4 << 30)
         _native.settle(_memory.arena)
-        self._home = Processes()
-        host = self._home.host.encode()
-        gate = _native.gate(host)
+        self._home = _home()
+        gate = _native.gate(self._home.listen.encode())
         token = (ctypes.c_uint8 * 16)()
-        self._to = (host, _native.gate_port(gate, token), token)
+        port = _native.gate_port(gate, token)
         # What is still to be written would be written by every copy.
         sys.stdout.flush()
         sys.stderr.flush()
@@ -184,6 +167,7 @@ class fork:
             self._home.stop()
             raise
         self._number = number
+        self._to = (self._home.host.encode(), port, token)
         if number:
             _native.gate_close(gate)
         else:
@@ -232,6 +216,7 @@ class fork:
             try:
                 sys.stdout.flush()
                 sys.stderr.flush()
+                self._home.leave()
             finally:
                 os._exit(code)
 

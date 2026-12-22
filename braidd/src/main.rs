@@ -281,7 +281,6 @@ impl Service {
                         devices.push(Device::Block(copy));
                     }
                 }
-                _ => return Err(format!("Braid can't copy the device {}", device.name()).into()),
             }
         }
         let boot = boot.ok_or("the machine has no boot disk")?;
@@ -290,7 +289,6 @@ impl Service {
             asked = match device {
                 Device::Net(net) => asked.net(net),
                 Device::Block(block) => asked.block(block),
-                _ => asked,
             };
         }
         let machine = asked.await?.id;
@@ -335,10 +333,10 @@ impl Service {
             going.spawn(async move { service.remove(&machine).await });
         }
         while going.join_next().await.is_some() {}
-        if let Some(point) = fork.point {
-            if let Err(error) = self.client.point(&point).remove().await {
-                eprintln!("fork {id}: its point stays: {error}");
-            }
+        if let Some(point) = fork.point
+            && let Err(error) = self.client.point(&point).remove().await
+        {
+            eprintln!("fork {id}: its point stays: {error}");
         }
     }
 

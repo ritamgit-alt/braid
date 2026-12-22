@@ -1,7 +1,7 @@
 name: virtax
 on:
   push:
-    paths: [infra/**, src/**, tests/**, .github/workflows/virtax.yml]
+    paths: [infra/**, src/**, tests/**, python/braid/**, braidd/**, .github/workflows/virtax.yml]
 permissions:
   contents: read
 concurrency:
@@ -26,5 +26,26 @@ jobs:
           . ~/virtax/env
           echo "::add-mask::$VIRTAX_API_KEY"
           infra/test-machine "$PWD"/built/*
+      - if: failure()
+        run: sudo journalctl -u 'virtax-*' -n 150 --no-pager
+
+  fork:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            braidd/target
+          key: fork-${{ hashFiles('braidd/Cargo.lock') }}
+      - name: Build the library with the oldest Rust it supports
+        run: docker run --rm -u "$(id -u)" -e HOME=/tmp -v "$PWD:/braid" -w /braid rust:1.71-slim-bookworm ./build
+      - run: infra/up-braid
+      - run: |
+          . ~/virtax/env
+          echo "::add-mask::$VIRTAX_API_KEY"
+          infra/test-fork
       - if: failure()
         run: sudo journalctl -u 'virtax-*' -n 150 --no-pager

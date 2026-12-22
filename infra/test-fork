@@ -1,0 +1,37 @@
+#!/bin/bash
+# Forks a machine from inside itself, FORKS times into COPIES, and draws a picture in several machines.
+# Afterwards nothing may be left behind.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+forks=${FORKS:-100} copies=${COPIES:-4}
+
+id() { jq -r .id; }
+net=$(vx network create --name fork --json | id)
+boot=$(vx disk from-image docker.io/library/python:3.12-slim --name fork-boot --json | id)
+vx disk wait "$boot"
+machine=$(vx machine create "$boot" --name program --cpus 1 --memory 512M --net "eth0=$net" --wait --json -- sleep infinity | id)
+in_it() { vx machine exec --no-terminal "$machine" --env BRAID_COPIES=machines --env PYTHONPATH=/braid/python -- "$@"; }
+trap 'echo "== the service said"; sudo cat /var/lib/virtax/services/host/braid/log' EXIT
+
+tar -cz python examples infra | vx machine exec --no-terminal --input "$machine" -- sh -c 'mkdir /braid && tar -xz -C /braid'
+in_it pip install --quiet --root-user-action=ignore numpy
+in_it uname -r
+
+echo "== $forks forks of $copies"
+in_it python3 /braid/infra/many-forks.py "$forks" "$copies"
+
+echo "== a picture"
+in_it python3 /braid/examples/render.py --copies 1 --width 320 --height 180 | tee /tmp/one
+in_it python3 /braid/examples/render.py --copies "$copies" --width 320 --height 180 | tee /tmp/many
+[ "$(awk '{print $NF}' /tmp/one)" = "$(awk '{print $NF}' /tmp/many)" ]
+
+echo "== left behind"
+for _ in $(seq 60); do
+    left=$( (vx machine list --json | jq -r '.machines[] | "machine \(.name)"'
+        vx point list --json | jq -r '.points[] | "point \(.name)"'
+        vx disk list --json | jq -r '.disks[] | "disk \(.name)"') | sort)
+    [ "$left" = $'disk fork-boot\nmachine program' ] && break
+    sleep 1
+done
+echo "$left"
+[ "$left" = $'disk fork-boot\nmachine program' ]
