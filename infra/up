@@ -14,7 +14,19 @@ home=${VIRTAX_HOME:-$HOME/virtax}
 releases=https://storage.googleapis.com/virtax-releases
 
 ls -l /dev/kvm
-umask "${UMASK:-077}"
+
+# virtax keeps 20 GiB of this disk free, or 2% if that is more, and starts to make room a little above
+# that. Below it a machine's writes wait, so a machine never finishes starting, and nothing says why.
+pool=${POOL:-10GiB}
+read -r size free < <(df -B1 --output=size,avail /var/lib | tail -1)
+need=$((size / 50 > 20 << 30 ? size / 50 : 20 << 30))
+need=$((need + size / 32))
+[ -e /var/lib/virtax/pool.img ] || need=$((need + $(numfmt --from=iec-i --suffix=B "$pool" | tr -d B)))
+if ((free < need)); then
+    echo "virtax needs $((need >> 30)) GiB free here, and there are $((free >> 30)) GiB" >&2
+    exit 1
+fi
+umask 077
 mkdir -p "$home" ~/.ssh
 cd "$home"
 
@@ -73,7 +85,7 @@ name = "worker-0"
 
 [worker.storage.pools.local]
 file = "/var/lib/virtax/pool.img"
-size = "${POOL:-10GiB}"
+size = "$pool"
 
 [[ingress]]
 name = "ingress-0"

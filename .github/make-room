@@ -1,0 +1,14 @@
+#!/bin/bash
+# Makes room on a server of GitHub's that is thrown away after the job. virtax keeps 20 GiB of a
+# worker's disk free, and below that its machines' writes wait: they hang as they start. The servers
+# that private repos get have less than that left beside the pool. These are tools that Braid doesn't use.
+set -euo pipefail
+[ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] || { echo "this is not a server of GitHub's: nothing is removed" >&2; exit 1; }
+unused=()
+for it in /usr/local/lib/android /usr/share/dotnet /usr/lib/dotnet /opt/hostedtoolcache/CodeQL /usr/local/.ghcup /opt/ghc /usr/share/swift /usr/local/julia* /opt/az; do
+    [ ! -d "$it" ] || unused+=("$it")
+done
+df -h / | tail -1
+sudo du -sh "${unused[@]}"
+printf '%s\0' "${unused[@]}" | sudo xargs -0 -P 8 -n 1 rm -rf
+df -h / | tail -1

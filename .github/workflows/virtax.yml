@@ -9,11 +9,11 @@ concurrency:
   cancel-in-progress: true
 jobs:
   machine:
-    if: false
     runs-on: ubuntu-26.04
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
+      - run: .github/make-room
       - run: uname -r; nproc; free -m; df -h /; grep -m1 'model name' /proc/cpuinfo
       - name: Build the tests to run anywhere
         run: |
@@ -31,11 +31,11 @@ jobs:
         run: sudo journalctl -u 'virtax-*' -n 150 --no-pager
 
   fork:
-    needs: machine
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - run: .github/make-room
       - uses: actions/cache@v4
         with:
           path: |
