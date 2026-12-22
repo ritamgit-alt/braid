@@ -1,0 +1,46 @@
+name: diagnose
+on:
+  push:
+    paths: [.github/workflows/diagnose.yml]
+permissions:
+  contents: read
+jobs:
+  boot:
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [ubuntu-26.04, ubuntu-24.04]
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@v4
+      - run: infra/up
+      - name: Boot machines of several shapes
+        run: |
+          . ~/virtax/env
+          echo "::add-mask::$VIRTAX_API_KEY"
+          set +e
+          lscpu | grep -E 'Model name|Hypervisor|Virtualization|^CPU\(s\)|Thread'
+          net=$(vx network create --name try --json | jq -r .id)
+          for image in busybox:1.37 python:3.12-slim; do
+            boot=$(vx disk from-image docker.io/library/$image --name $image --json | jq -r .id)
+            vx disk wait "$boot" > /dev/null 2>&1
+            for shape in "1 512M" "1 1G" "2 1G"; do
+              read -r cpus memory <<< "$shape"
+              copy=$(vx disk copy "$boot" --name copy --json | jq -r .id); vx disk wait "$copy" > /dev/null 2>&1
+              start=$(date +%s%3N)
+              machine=$(vx machine create "$copy" --name "try" --cpus $cpus --memory $memory --net "eth0=$net" --json -- sleep 86400 | jq -r .id)
+              timeout 30 vx machine wait "$machine" running > /dev/null 2>&1
+              ended=$?
+              echo "== $image, $shape: $([ $ended = 0 ] && echo runs || echo STUCK) after $(($(date +%s%3N) - start)) ms"
+              if [ $ended != 0 ]; then
+                vx machine get "$machine"
+                echo "-- its console"; timeout 4 vx machine console "$machine" < /dev/null 2>&1 | tail -60
+              fi
+              vx machine stop "$machine" --force --wait > /dev/null 2>&1
+            done
+          done
+          echo "== the worker said"
+          sudo journalctl -u virtax-worker --no-pager -o cat | grep -vE 'INFO' | tail -60
+          sudo ls -la /var/lib/virtax /var/lib/virtax/machines 2>/dev/null | head -40
+          sudo dmesg | grep -iE 'kvm|virtax' | tail -20
