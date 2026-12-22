@@ -23,7 +23,9 @@ extern "C" {
 
 const READ_WRITE: c_int = 1 | 2;
 const SHARED: c_int = 1;
-const PRIVATE: c_int = 2;
+/// With MAP_NORESERVE: Linux otherwise takes the whole view for memory that will be used, and refuses
+/// one larger than the machine's memory, though most of it is never written.
+const PRIVATE: c_int = 2 | if cfg!(target_os = "macos") { 0x40 } else { 0x4000 };
 const FIXED: c_int = 0x10;
 const PAGE_SIZE: c_int = if cfg!(target_os = "macos") { 29 } else { 30 };
 

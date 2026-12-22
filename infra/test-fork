@@ -17,6 +17,9 @@ tar -cz python examples infra | vx machine exec --no-terminal --input "$machine"
 in_it pip install --quiet --root-user-action=ignore numpy
 in_it uname -r
 
+echo "== in this one machine, with processes as copies"
+in_it env BRAID_COPIES=processes python3 /braid/python/tests/test_use.py
+
 echo "== $forks forks of $copies"
 in_it python3 /braid/infra/many-forks.py "$forks" "$copies"
 

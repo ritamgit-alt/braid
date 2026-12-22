@@ -110,6 +110,18 @@ fn a_refused_merge_leaves_both_the_memory_and_the_base() {
 }
 
 #[test]
+fn an_arena_can_be_larger_than_the_machines_memory() {
+    let mut arena = Arena::new(64 << 30).unwrap();
+    let at = arena.allocate(PAGE, 1, Rule::One).unwrap();
+    arena.memory()[at] = 7;
+    arena.settle().unwrap();
+    arena.memory()[at] = 8;
+    assert!(arena.written().unwrap().contains(&0));
+    arena.undo().unwrap();
+    assert_eq!(arena.memory()[at], 7);
+}
+
+#[test]
 fn arrays_start_on_pages_and_never_overlap() {
     let mut arena = Arena::new(4 * PAGE).unwrap();
     assert_eq!(arena.allocate(1, 1, Rule::One), Some(0));
