@@ -6,8 +6,9 @@
 #     infra/join meet NEED TELL   reads theirs from said-*/here, picks NEED of them, and links those
 #     infra/join stay           on a worker: waits until the control server is done with it, or gone
 #
-# The workers `meet` picks have the same processor, as a running machine can't go on with one that lacks
-# something it uses. Of those it prefers servers of one region, as a machine's memory goes between them.
+# The workers `meet` picks have the same processor with the same features, as a running machine can't go on
+# with one that lacks something it uses. Of those it prefers servers of one region, as a machine's memory
+# goes between them.
 # It adds to the file TELL role=control, worker or none, at=this server's address, and workers=theirs. All
 # servers read the same and so pick the same.
 set -euo pipefail
@@ -24,8 +25,10 @@ say)
     region=${region,,}
     mapfile -t seen < <(infra/link seen $port)
     [ "${seen[0]}" = "${seen[1]:-}" ] || echo "the port changes with whom it sends to: ${seen[*]}" >&2
+    # The name alone is not enough: some servers hide features that others with the same processor show.
     cpu=$(lscpu | sed -n 's/^Model name: *//p' | head -1 | tr -s ' ' _)
-    echo "$region ${cpu:-unknown} ${seen[0]} $(wg pubkey < ~/link-key) $(cut -d' ' -f1,2 ~/.ssh/id_ed25519.pub)" > here
+    can=$(grep -m1 '^flags' /proc/cpuinfo | cut -d: -f2 | tr -s ' ' '\n' | sort | md5sum | cut -c1-8)
+    echo "$region ${cpu:-unknown}:$can ${seen[0]} $(wg pubkey < ~/link-key) $(cut -d' ' -f1,2 ~/.ssh/id_ed25519.pub)" > here
     cut -d' ' -f1-3 here
     ;;
 meet)
