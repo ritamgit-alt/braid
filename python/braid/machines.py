@@ -123,12 +123,12 @@ class Machines:
             self._looked = time.monotonic()
         return self._ended.__contains__
 
-    def leave(self):
-        """The last thing a copy does. Its machine goes."""
-        self._insist("done")
+    def leave(self, well):
+        """The last thing a copy does. `well` is whether the program has what it did."""
+        self._insist("done" if well else "lost")
 
-    def stop(self, patience=0.0):
-        """Ends the copies. The service sees to it, so there is nothing to wait for."""
+    def stop(self, well, patience=0.0):
+        """Ends the copies, which are all done if it went `well`. The service sees to it."""
         if self._forked:
-            self._insist("end")
+            self._insist("end", "well" if well else "")
             self._forked = False

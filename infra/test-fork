@@ -52,14 +52,16 @@ else
     cat /tmp/full && grep -q 'no room for this fork' /tmp/full
 fi
 kill $!
-# The program itself, and the copies of at most two forks: the one it makes and the one that goes.
+# The program itself, the copies of at most two forks, the one it makes and the one that goes, and those that
+# stay on the other workers for the next fork.
 echo "the program's machine wrote $(awk "BEGIN {print $(written) - $before}") MiB to its disk in all forks together"
 echo "the layers of its disk, by how many pieces of 64 MiB each takes:"
 sudo virtax-control --config /etc/virtax/control.toml layers "$boot" |
     awk '$2 == "frozen" || $2 == "live" {n[$2 " " $4]++} END {for (it in n) print "  " n[it] " " it}' | sort
 most=$(sort -n /tmp/there | tail -1 | cut -d' ' -f1)
 echo "at most $most machines at once"
-[ "$most" -le $((1 + 2 * (copies - 1))) ]
+others=$(wc -w <<< "${WORKERS:-here}")
+[ "$most" -le $((1 + 2 * (copies - 1) + others - 1)) ]
 echo "where the copies ran, by how often they were seen there:"
 sort /tmp/where | uniq -c
 if [ -n "${WORKERS:-}" ]; then [ "$(sort -u /tmp/where | wc -l)" = "$(wc -w <<< "$WORKERS")" ]; fi

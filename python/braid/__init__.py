@@ -191,7 +191,7 @@ class fork:
         except BaseException:
             _native.gate_close(gate)
             shares.close()
-            self._home.stop()
+            self._home.stop(False)
             raise
         self._number = number
         self._to = (self._home.host.encode(), port, token)
@@ -204,7 +204,7 @@ class fork:
                 self._waiting = _native.receive(gate, _memory.arena, self._copies)
             except BaseException:
                 shares.close()
-                self._home.stop()
+                self._home.stop(False)
                 raise
             shares.serve()
         self._shares = shares
@@ -226,7 +226,7 @@ class fork:
             raise
         finally:
             self._shares.close()
-            self._home.stop(patience=5.0 if kind is None else 0.0)
+            self._home.stop(kind is None, patience=5.0 if kind is None else 0.0)
             if kind is not None:
                 _native.undo(_memory.arena)
 
@@ -249,7 +249,7 @@ class fork:
             try:
                 sys.stdout.flush()
                 sys.stderr.flush()
-                self._home.leave()
+                self._home.leave(code == 0)
             finally:
                 os._exit(code)
 

@@ -35,10 +35,10 @@ class Processes:
                 del self._running[number]
         return lambda number: number not in self._running
 
-    def leave(self):
+    def leave(self, well):
         """The last thing a copy does."""
 
-    def stop(self, patience=0.0):
+    def stop(self, well, patience=0.0):
         """Ends the copies. They have `patience` seconds to end by themselves."""
         until = time.monotonic() + patience
         while self._running and time.monotonic() < until:
