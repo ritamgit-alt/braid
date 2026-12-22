@@ -1,11 +1,17 @@
 #!/bin/bash
-# Makes the Linux server this runs on a virtax cluster of one node, and leaves `vx` ready to use:
+# Makes a virtax cluster and leaves `vx` ready to use. By itself it takes the Linux server it runs on
+# for all of it:
 #
 #     infra/up && . ~/virtax/env
 #
 # It needs x86-64, /dev/kvm, a kernel of 6.17 or later and sudo without a password. It is for servers
 # that are thrown away: it lets this user SSH to itself, and opens the firewall for forwarding.
 # The steps are those of https://docs.virtax.dev/setup/install/one-server.md
+#
+# With WORKERS, the addresses of other servers, those are the workers and this server only controls
+# them. This user has to reach them by SSH, and BUCKET is the Google Cloud bucket they keep all disks
+# and saved memory in: https://docs.virtax.dev/setup/install/google-cloud.md
+#
 # MORE is text to add to the cluster's file, such as a host service.
 # POOL is the size of the storage that all disks and saved memory share. Its file takes only what is
 # written to it, so it may be larger than the server's disk. FILLED is how much of it that may become.
@@ -15,18 +21,19 @@ version=${VIRTAX_VERSION:-0.1.18}
 home=${VIRTAX_HOME:-$HOME/virtax}
 releases=https://storage.googleapis.com/virtax-releases
 
-ls -l /dev/kvm
-
 # virtax keeps 20 GiB of this disk free, or 2% if that is more, and starts to make room a little above
 # that. Below it a machine's writes wait, so a machine never finishes starting, and nothing says why.
 pool=${POOL:-10GiB} filled=${FILLED:-${POOL:-10GiB}}
-read -r size free < <(df -B1 --output=size,avail /var/lib | tail -1)
-need=$((size / 50 > 20 << 30 ? size / 50 : 20 << 30))
-need=$((need + size / 32))
-[ -e /var/lib/virtax/pool.img ] || need=$((need + $(numfmt --from=iec-i --suffix=B "$filled" | tr -d B)))
-if ((free < need)); then
-    echo "virtax needs $((need >> 30)) GiB free here, and there are $((free >> 30)) GiB" >&2
-    exit 1
+if [ -z "${WORKERS:-}" ]; then
+    ls -l /dev/kvm
+    read -r size free < <(df -B1 --output=size,avail /var/lib | tail -1)
+    need=$((size / 50 > 20 << 30 ? size / 50 : 20 << 30))
+    need=$((need + size / 32))
+    [ -e /var/lib/virtax/pool.img ] || need=$((need + $(numfmt --from=iec-i --suffix=B "$filled" | tr -d B)))
+    if ((free < need)); then
+        echo "virtax needs $((need >> 30)) GiB free here, and there are $((free >> 30)) GiB" >&2
+        exit 1
+    fi
 fi
 umask 077
 mkdir -p "$home" ~/.ssh
@@ -48,10 +55,56 @@ read -r card address < <(ip -json route get 1.1.1.1 | jq -r '.[0] | "\(.dev) \(.
 [ -f ~/.ssh/id_ed25519 ] || ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519
 grep -qsFf ~/.ssh/id_ed25519.pub ~/.ssh/authorized_keys || cat ~/.ssh/id_ed25519.pub >> ~/.ssh/authorized_keys
 sudo systemctl start ssh
-ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new "$USER@$address" sudo -n true
+for at in "$address" ${WORKERS:-}; do
+    ssh -n -o BatchMode=yes -o StrictHostKeyChecking=accept-new "$USER@$at" sudo -n true
+done
 
-# Docker drops what it does not forward itself, and that includes what machines send out.
-sudo iptables -P FORWARD ACCEPT
+if [ -n "${WORKERS:-}" ]; then
+    # A new cluster takes a new place in the bucket, as it knows nothing of what is in an old one.
+    [ -f prefix ] || echo "braid/$(date +%s)" > prefix
+    nodes="
+[cluster.worker.storage.pools.shared]
+store = \"gcs\"
+bucket = \"$BUCKET\"
+prefix = \"$(cat prefix)\"
+size = \"1TiB\"
+"
+    number=0
+    for at in $WORKERS; do
+        nodes+="
+[[worker]]
+name = \"worker-$((number++))\"
+ssh = \"$USER@$at\"
+at = \"$at\"
+"
+    done
+else
+    # Docker drops what it does not forward itself, and that includes what machines send out.
+    sudo iptables -P FORWARD ACCEPT
+    nodes="
+[[cluster.ranges]]
+name = \"ports\"
+use = \"ports\"
+blocks = [\"$address/32\"]
+only = [{ from = 30000, to = 32767 }]
+
+[[cluster.ranges]]
+name = \"hosts\"
+use = \"hosts\"
+blocks = [\"$address/32\"]
+
+[[worker]]
+name = \"worker-0\"
+
+[worker.storage.pools.local]
+file = \"/var/lib/virtax/pool.img\"
+size = \"$pool\"
+
+[[ingress]]
+name = \"ingress-0\"
+addresses = [\"$address\"]
+"
+fi
 
 cat > cluster.toml <<TOML
 [release]
@@ -63,17 +116,6 @@ ssh = "$USER@$address"
 at = "$address"
 name_servers = ["1.1.1.1", "8.8.8.8"]
 
-[[cluster.ranges]]
-name = "ports"
-use = "ports"
-blocks = ["$address/32"]
-only = [{ from = 30000, to = 32767 }]
-
-[[cluster.ranges]]
-name = "hosts"
-use = "hosts"
-blocks = ["$address/32"]
-
 [cluster.worker]
 outside = "$card"
 
@@ -82,21 +124,13 @@ ${MORE:-}
 [[control]]
 name = "ctl-0"
 
-[[worker]]
-name = "worker-0"
-
-[worker.storage.pools.local]
-file = "/var/lib/virtax/pool.img"
-size = "$pool"
-
-[[ingress]]
-name = "ingress-0"
-addresses = ["$address"]
+$nodes
 TOML
 
 ./virtax-install-linux-x86_64 up cluster.toml
 cat > env <<ENV
 export VIRTAX_API=$address VIRTAX_API_KEY=\$(cat "$home/.virtax-state/api-key") PATH="$home:\$PATH"
+export WORKERS="${WORKERS:-}"
 ENV
 . ./env
 vx node list

@@ -1,24 +1,33 @@
 #!/bin/bash
-# Makes this Linux server a virtax cluster of one node that has Braid's service:
+# Makes a virtax cluster that has Braid's service, of this Linux server or of WORKERS as infra/up says:
 #
 #     infra/up-braid && . ~/virtax/env
 #
-# It needs what infra/up needs, and also docker and Rust.
+# It needs what infra/up needs, and also docker and Rust. BRAIDD is the service's program, if it is
+# built already.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# With its target named, cargo builds only the program itself without shared libraries.
-target=$(rustc -vV | sed -n 's/^host: //p')
-(cd braidd && cargo build --release --target "$target")
-file "braidd/target/$target/release/braidd" | grep -q static
+braidd=${BRAIDD:-}
+if [ -z "$braidd" ]; then
+    # With its target named, cargo builds only the program itself without shared libraries.
+    target=$(rustc -vV | sed -n 's/^host: //p')
+    (cd braidd && cargo build --release --target "$target")
+    braidd=braidd/target/$target/release/braidd
+fi
+file "$braidd" | grep -q static
 
-# virtax takes a service's program from an image. This registry is on an address that only this
-# server has, and virtax takes from such an address only when it is given a sign-in for it.
-bridge=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
+# virtax takes a service's program from an image. This registry is on an address that only the cluster
+# reaches, and virtax takes from such an address only when it is given a sign-in for it.
+if [ -n "${WORKERS:-}" ]; then
+    from=$(ip -json route get 1.1.1.1 | jq -r '.[0].prefsrc')
+else
+    from=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
+fi
 docker inspect braid-registry > /dev/null 2>&1 ||
-    docker run -d --name braid-registry -p 127.0.0.1:5000:5000 -p "$bridge:5000:5000" registry:2
+    docker run -d --name braid-registry -p 127.0.0.1:5000:5000 -p "$from:5000:5000" registry:2
 printf 'FROM scratch\nCOPY braidd /braidd\nENTRYPOINT ["/braidd"]\n' |
-    docker build -q -t 127.0.0.1:5000/braidd -f - "braidd/target/$target/release"
+    docker build -q -t 127.0.0.1:5000/braidd -f - "$(dirname "$braidd")"
 docker push -q 127.0.0.1:5000/braidd
 digest=$(docker inspect 127.0.0.1:5000/braidd --format '{{index .RepoDigests 0}}' | sed 's/.*@//')
 
@@ -27,21 +36,22 @@ infra/up
 store=$(vx secret store list --json | jq -r '.stores[] | select(.name == "braid") | .id')
 # The key's file ends in a line break, which virtax's client takes for a part of the key and refuses.
 [ -n "$store" ] || store=$(printf %s "$VIRTAX_API_KEY" | vx secret store create --name braid --secret api-key=- --json | jq -r .id)
-vx registry-credential list --json | jq -e --arg it "$bridge:5000" '.credentials[] | select(.registry == $it)' > /dev/null ||
-    echo -n none | vx registry-credential create "$bridge:5000" --username none --password-stdin > /dev/null
+vx registry-credential list --json | jq -e --arg it "$from:5000" '.credentials[] | select(.registry == $it)' > /dev/null ||
+    echo -n none | vx registry-credential create "$from:5000" --username none --password-stdin > /dev/null
 
 MORE="
 [[cluster.host_services]]
 name = \"braid\"
 at = \"169.254.70.77\"
-image = \"$bridge:5000/braidd@$digest\"
+image = \"$from:5000/braidd@$digest\"
 variables = { VIRTAX_API = \"$VIRTAX_API\", VIRTAX_API_KEY = { store = \"$store\", name = \"api-key\" } }
 " infra/up
 vx host-service list
+log=/var/lib/virtax/services/host/braid/log
 for _ in $(seq 60); do
-    if sudo grep -q 'braidd listens' /var/lib/virtax/services/host/braid/log 2> /dev/null; then exit 0; fi
+    if infra/on-workers sudo grep -q 'braidd listens' "$log" 2> /dev/null; then exit 0; fi
     sleep 1
 done
 echo "Braid's service did not start" >&2
-sudo cat /var/lib/virtax/services/host/braid/log >&2 || true
+infra/on-workers sudo cat "$log" >&2 || true
 exit 1

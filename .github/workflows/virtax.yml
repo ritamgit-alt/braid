@@ -60,6 +60,14 @@ jobs:
             ~/.cargo/registry
             braidd/target
           key: ${{ steps.built.outputs.cache-primary-key }}
+      # For servers elsewhere, which then run what was tested here: see infra/cloud.
+      - if: ${{ !matrix.full }}
+        run: mkdir linux && cp python/braid/libbraid.so braidd/target/x86_64-unknown-linux-gnu/release/braidd linux/
+      - if: ${{ !matrix.full }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: linux
       - run: POOL=${{ matrix.pool }} FILLED=10GiB infra/up-braid
       - run: |
           . ~/virtax/env

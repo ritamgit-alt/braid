@@ -1,0 +1,49 @@
+#!/bin/bash
+# Times the same picture in one machine, in copies that share its worker, and in copies on all workers.
+# It takes about SECONDS_ALONE in one machine. The best of one worker against the best of all of them is
+# what more workers are worth. It goes on with the machine that infra/test-fork leaves.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+alone=${SECONDS_ALONE:-60} rounds=${ROUNDS:-3}
+read -ra all <<< "$WORKERS"
+threads=$(ssh -n -o BatchMode=yes "${all[0]}" nproc)
+
+read -r machine on < <(vx machine list --json | jq -r '.machines[] | select(.name == "program") | "\(.id) \(.on)"')
+in_it() { vx machine exec --no-terminal "$machine" --env BRAID_COPIES=machines --env PYTHONPATH=/braid/python -- "$@"; }
+others() { for i in "${!all[@]}"; do [ "worker-$i" = "$on" ] || vx node "$1" "worker-$i" > /dev/null; done; }
+trap 'others include' EXIT
+
+draw() { in_it python3 /braid/examples/render.py --samples "$samples" --copies "$1"; }
+samples=4
+took=$(draw 1 | awk '{print $3}')
+samples=$(awk "BEGIN {print int($samples * $alone / $took + 0.5)}")
+echo "$samples samples for each point, on ${#all[@]} workers of $threads processors, $rounds rounds"
+
+: > /tmp/speed
+time_it() { draw "$2" | sed "s/^/$1 worker(s)  /" | tee -a /tmp/speed; }
+for _ in $(seq "$rounds"); do
+    others exclude
+    time_it 1 1
+    time_it 1 "$threads"
+    others include
+    time_it "${#all[@]}" "${#all[@]}"
+    time_it "${#all[@]}" $((${#all[@]} * threads))
+done
+
+python3 - <<'P'
+import collections, statistics
+times, pictures = collections.defaultdict(list), set()
+for line in open("/tmp/speed"):
+    word = line.split()
+    times[int(word[0]), int(word[3])].append(float(word[4]))
+    pictures.add(word[-1])
+assert len(pictures) == 1, f"the pictures differ: {pictures}"
+print("\nworkers  copies  median s  all")
+middle = {it: statistics.median(took) for it, took in times.items()}
+for it, took in times.items():
+    print(f"{it[0]:7}  {it[1]:6}  {middle[it]:8.2f}  {sorted(took)}")
+most = max(workers for workers, _ in times)
+one, many = (min(took for it, took in middle.items() if it[0] == workers) for workers in (1, most))
+print(f"\nthe best of {most} workers is {one / many:.2f} times as fast as the best of one, with the same picture")
+print(f"one copy on each of {most} workers is {middle[1, 1] / middle[most, most]:.2f} times as fast as one copy")
+P

@@ -1,0 +1,7 @@
+#!/bin/bash
+# Runs a command on every worker of the cluster: on those that WORKERS names, or else on this server.
+set -euo pipefail
+[ -n "${WORKERS:-}" ] || exec "$@"
+for at in $WORKERS; do
+    ssh -n -o BatchMode=yes "$at" "$(printf '%q ' "$@")"
+done

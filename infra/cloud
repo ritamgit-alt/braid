@@ -1,0 +1,172 @@
+#!/bin/bash
+# Rents a virtax cluster with Braid's service on Google Cloud for tests, and gives it back:
+#
+#     infra/cloud up      makes a control node and 3 workers, and installs virtax and Braid on them
+#     infra/cloud test    forks across the workers, then times a picture on one of them and on all
+#     infra/cloud ssh     opens a shell on the control node, or runs a command there
+#     infra/cloud left    shows all that there is now
+#     infra/cloud down    deletes all of it
+#
+# The servers have 8 processors together, which is what Google's free trial allows, and cost about
+# 0.44 USD an hour. Each of them DELETES ITSELF after HOURS, 4 if not given, whatever happens to this
+# script. The bucket with the machines' disks and memory stays until `down`.
+#
+# It needs gcloud, signed in and with a project, and gh for the programs that GitHub has built and
+# tested. Only this computer's address can reach the servers.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+hours=${HOURS:-4} zone=${ZONE:-us-central1-a} region=${zone%-*}
+worker=${WORKER_TYPE:-n2-standard-2} control=${CONTROL_TYPE:-e2-standard-2} count=${COUNT:-3}
+state=${BRAID_CLOUD:-$HOME/.braid-cloud} net=10.10.0
+umask 077
+mkdir -p "$state"
+
+project=$(gcloud config get-value project 2> /dev/null)
+[ -n "$project" ] || { echo "gcloud has no project: gcloud config set project NAME" >&2; exit 1; }
+google() { gcloud --quiet --project "$project" "$@"; }
+has() { google "$@" > /dev/null 2>&1; }
+
+# A bucket's name is taken for everyone, so it has a random part, and says nothing of whose it is.
+[ -f "$state/bucket" ] || echo "braid-pool-$(openssl rand -hex 6)" > "$state/bucket"
+bucket=$(cat "$state/bucket")
+account=braid-node@$project.iam.gserviceaccount.com
+workers=() addresses=()
+for ((i = 0; i < count; i++)); do workers+=("braid-worker-$i") addresses+=("$net.$((20 + i))"); done
+
+outside() { google compute instances describe "$1" --zone "$zone" --format 'value(networkInterfaces[0].accessConfigs[0].natIP)'; }
+on() {
+    local at=$1
+    shift
+    ssh -i "$state/key" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=20 \
+        -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$state/known_hosts" "ubuntu@$at" "$@"
+}
+again() { # Tries a command until it works, for what Google takes a while to get ready.
+    local why
+    for _ in $(seq 30); do why=$("$@" 2>&1 > /dev/null) && return; sleep 4; done
+    echo "$why" >&2
+    return 1
+}
+all() { # Waits for the jobs behind this, and fails if one did.
+    local job bad=0
+    for job in $(jobs -p); do wait "$job" || bad=1; done
+    return $bad
+}
+
+network() {
+    has compute networks describe braid || google compute networks create braid --subnet-mode custom
+    has compute networks subnets describe braid --region "$region" ||
+        google compute networks subnets create braid --network braid --region "$region" --range "$net.0/24"
+    has compute firewall-rules describe braid-inside ||
+        google compute firewall-rules create braid-inside --network braid --source-ranges "$net.0/24" --allow all
+    local here
+    here=$(curl -4fsS https://checkip.amazonaws.com)/32
+    if has compute firewall-rules describe braid-ssh; then
+        google compute firewall-rules update braid-ssh --source-ranges "$here"
+    else
+        google compute firewall-rules create braid-ssh --network braid --source-ranges "$here" --allow tcp:22
+    fi
+}
+
+pool() {
+    has storage buckets describe "gs://$bucket" ||
+        google storage buckets create "gs://$bucket" --location "$region" --placement "$zone" \
+            --default-storage-class RAPID --enable-hierarchical-namespace --uniform-bucket-level-access
+    has iam service-accounts describe "$account" || google iam service-accounts create braid-node
+    for role in objectUser legacyBucketReader; do
+        again google storage buckets add-iam-policy-binding "gs://$bucket" \
+            --member "serviceAccount:$account" --role "roles/storage.$role"
+    done
+}
+
+server() { # NAME TYPE ADDRESS DISK and more options
+    has compute instances describe "$1" --zone "$zone" && return
+    google compute instances create "$1" --zone "$zone" --machine-type "$2" --subnet braid --private-network-ip "$3" \
+        --boot-disk-size "$4" --boot-disk-type pd-balanced --can-ip-forward \
+        --image-family ubuntu-2604-lts-amd64 --image-project ubuntu-os-cloud \
+        --service-account "$account" --scopes devstorage.read_write \
+        --max-run-duration "${hours}h" --instance-termination-action DELETE \
+        --metadata "enable-oslogin=FALSE,block-project-ssh-keys=TRUE,ssh-keys=ubuntu:$(cat "$state/key.pub")" "${@:5}"
+}
+
+prepare() { # What each server needs before virtax is installed.
+    local at
+    at=$(outside "$1")
+    again on "$at" true
+    on "$at" 'bash -s' "$1" <<'THERE'
+set -euo pipefail
+cloud-init status --wait > /dev/null || true
+echo 'net.ipv4.conf.all.rp_filter = 2' | sudo tee /etc/sysctl.d/61-rp-filter.conf > /dev/null
+sudo sysctl -qp /etc/sysctl.d/61-rp-filter.conf
+export DEBIAN_FRONTEND=noninteractive
+sudo apt-get -qq -o DPkg::Lock::Timeout=120 update
+if [ "$1" = braid-control ]; then
+    sudo -E apt-get -qq -o DPkg::Lock::Timeout=120 install -y docker.io jq file > /dev/null
+    sudo usermod -aG docker "$USER"
+else
+    ls -l /dev/kvm
+fi
+echo "$1: $(uname -r), $(nproc) processors, $(free -m | awk '/^Mem/ {print $2}') MiB, $(df -h --output=avail / | tail -1) free"
+THERE
+}
+
+case ${1:-} in
+up)
+    trap '[ $? = 0 ] || echo "this did not finish. What was made stays until: infra/cloud down" >&2' EXIT
+    [ -f "$state/key" ] || ssh-keygen -q -t ed25519 -N '' -C braid -f "$state/key"
+    google services enable compute.googleapis.com storage.googleapis.com iam.googleapis.com
+    if [ ! -f "$state/built/braidd" ] || [ -n "${FRESH:-}" ]; then
+        run=$(gh run list --workflow virtax.yml --branch virtax --status success --limit 1 --json databaseId,headSha -q '.[0] | "\(.databaseId) \(.headSha[:7])"')
+        echo "Braid's programs are those that GitHub built from ${run#* }"
+        rm -rf "$state/built"
+        gh run download "${run% *}" --name linux --dir "$state/built"
+    fi
+    network & pool & all
+    rm -f "$state/known_hosts"
+    server braid-control "$control" "$net.10" 30GB &
+    for i in "${!workers[@]}"; do
+        server "${workers[i]}" "$worker" "${addresses[i]}" 60GB --enable-nested-virtualization &
+    done
+    all
+    for it in braid-control "${workers[@]}"; do prepare "$it" & done
+    all
+    at=$(outside braid-control)
+    # A key that opens nothing but these servers.
+    on "$at" 'umask 077; mkdir -p ~/.ssh; cat > ~/.ssh/id_ed25519; ssh-keygen -yf ~/.ssh/id_ed25519 > ~/.ssh/id_ed25519.pub' < "$state/key"
+    COPYFILE_DISABLE=1 tar --exclude __pycache__ --exclude 'libbraid.*' -cz python examples infra |
+        on "$at" 'rm -rf braid && mkdir braid && tar -xz -C braid'
+    COPYFILE_DISABLE=1 tar -cz -C "$state/built" . | on "$at" 'tar -xz -C braid && chmod +x braid/braidd && mv braid/libbraid.so braid/python/braid/'
+    on "$at" "cd braid && mkdir -p image && mv braidd image/ && WORKERS='${addresses[*]}' BUCKET=$bucket BRAIDD=image/braidd infra/up-braid"
+    ;;
+test)
+    on "$(outside braid-control)" ". ~/virtax/env && cd braid && FORKS=${FORKS:-30} infra/test-fork && ROUNDS=${ROUNDS:-3} infra/test-speed"
+    ;;
+ssh)
+    at=$(outside braid-control)
+    if [ $# -gt 1 ]; then on "$at" ". ~/virtax/env && cd braid && ${*:2}"; else on "$at" -t; fi
+    ;;
+left)
+    google compute instances list --filter 'name~^braid-' --format 'table(name,status,machineType.basename(),creationTimestamp)'
+    google compute disks list --filter 'name~^braid-' --format 'table(name,sizeGb,status)'
+    google storage buckets list --filter 'name~^braid-pool-' --format 'value(name)'
+    ;;
+down)
+    there=$(google compute instances list --filter "name~^braid- AND zone:$zone" --format 'value(name)')
+    # shellcheck disable=SC2086
+    [ -z "$there" ] || google compute instances delete $there --zone "$zone" --delete-disks all
+    ! has storage buckets describe "gs://$bucket" || google storage rm --recursive "gs://$bucket"
+    for it in braid-inside braid-ssh; do
+        ! has compute firewall-rules describe "$it" || google compute firewall-rules delete "$it"
+    done
+    ! has compute networks subnets describe braid --region "$region" ||
+        google compute networks subnets delete braid --region "$region"
+    ! has compute networks describe braid || google compute networks delete braid
+    ! has iam service-accounts describe "$account" || google iam service-accounts delete "$account"
+    rm -f "$state/bucket"
+    "$0" left
+    ;;
+*)
+    sed -n '2,/^set /p' "$0" | sed '$d; s/^# \{0,1\}//'
+    exit 2
+    ;;
+esac

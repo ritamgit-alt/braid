@@ -1,12 +1,18 @@
 #!/bin/bash
 # Forks a machine from inside itself, FORKS times into COPIES, and draws a picture in several machines.
 # Afterwards nothing may be left behind. FULL=1 is for a pool that is too small for this: then a fork has
-# to be refused, and nothing may be left either.
+# to be refused, and nothing may be left either. In a cluster of several workers, copies have to run on
+# all of them.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 forks=${FORKS:-100} copies=${COPIES:-4}
 
 id() { jq -r .id; }
+# What an earlier run of this left.
+for it in $(vx machine list --json | jq -r '.machines[] | select(.name == "program") | .id'); do
+    vx machine stop "$it" --force --wait > /dev/null || true
+    vx machine remove "$it" --disks all
+done
 net=$(vx network create --name fork --json | id)
 boot=$(vx disk from-image docker.io/library/python:3.12-slim --name fork-boot --json | id)
 vx disk wait "$boot"
@@ -17,7 +23,7 @@ ended() {
     echo "== what there was, every 3 seconds"
     cat /tmp/there || true
     echo "== the service said"
-    sudo cat /var/lib/virtax/services/host/braid/log
+    infra/on-workers sudo cat /var/lib/virtax/services/host/braid/log
 }
 trap ended EXIT
 
@@ -32,7 +38,9 @@ written() { in_it sh -c 'cat /sys/block/*/stat' | awk '{n += $7} END {print n / 
 before=$(written)
 
 echo "== $forks forks of $copies"
+: > /tmp/where
 while sleep 3; do
+    vx machine list --json | jq -r '.machines[] | select(.name != "program") | .on // empty' >> /tmp/where
     echo "$(vx machine list --json | jq '.machines | length') machines, $(vx point list --json | jq '.points | length') points," \
         "$(vx disk list --json | jq '.disks | length') disks, pool: $(vx cluster pool | sed -n 2p), the server: $(df -h --output=avail / | tail -1)"
 done > /tmp/there &
@@ -52,6 +60,9 @@ sudo virtax-control --config /etc/virtax/control.toml layers "$boot" |
 most=$(sort -n /tmp/there | tail -1 | cut -d' ' -f1)
 echo "at most $most machines at once"
 [ "$most" -le $((1 + 2 * (copies - 1))) ]
+echo "where the copies ran, by how often they were seen there:"
+sort /tmp/where | uniq -c
+if [ -n "${WORKERS:-}" ]; then [ "$(sort -u /tmp/where | wc -l)" = "$(wc -w <<< "$WORKERS")" ]; fi
 
 if [ -z "${FULL:-}" ]; then
     echo "== a picture"
