@@ -75,7 +75,7 @@ All of this was made during the hackathon.
   written to its disk or not. Braid refuses a fork that the pool may have no room for, and says so.
 - **A program that forks without a break waits longer now and then.** Each fork also freezes the
   program's memory, and virtax can merge those layers only while no copy uses them. At 64 layers it has
-  to. On the small test server the 64th fork took about 5 seconds, and the others about 1.
+  to. On the small test servers the 64th fork took 4 to 5 seconds, and most took about 1.
 
 ## Tests
 
