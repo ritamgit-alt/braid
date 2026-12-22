@@ -4,8 +4,8 @@
 
     a = braid.zeros((1000, 1000))
     with braid.fork(16) as me:
-        rows = me.share(1000)
-        a[rows] = work(rows)
+        for row in me.each(1000):
+            a[row] = work(row)
     # The copies are gone, and `a` has everyone's rows.
 
 The program itself is copy 0 and works too. Only Braid's own arrays are merged. Everything else a
@@ -22,6 +22,7 @@ import numpy
 
 from . import _native
 from .errors import Conflict, CopyFailed, CopyLost, Error
+from .shares import Asks, Shares
 
 __all__ = ["Conflict", "CopyFailed", "CopyLost", "Error", "array", "fork", "memory", "zeros"]
 
@@ -118,8 +119,32 @@ def array(values, dtype=None, *, sum=False, name=None):
 class Me:
     """Which copy this is."""
 
-    def __init__(self, number, copies):
+    def __init__(self, number, copies, shares=None):
         self.number, self.copies = number, copies
+        self._shares, self._loops = shares, 0
+
+    def each(self, of, *, least=1):
+        """The numbers of `range(of)`, or the items of a list, each in one copy only.
+
+        A copy gets more whenever it is done with what it has, so quick ones do more, and the program
+        begins before the others are there. All copies have to run the same loops in the same order.
+        Who gets what is different each time: what is done for a number may depend only on the number.
+        `least` is how many at least are handed out at once, for loops with very short turns.
+        """
+        items = range(of) if hasattr(of, "__index__") else of
+        if least < 1:
+            raise ValueError("at least 1 number has to be handed out at once")
+        loop, self._loops = self._loops, self._loops + 1
+
+        def turns():
+            while True:
+                start, stop = self._shares.take(loop, len(items), least)
+                if start == stop:
+                    return
+                for at in range(start, stop):
+                    yield items[at]
+
+        return turns()
 
     def share(self, n):
         """This copy's part of `range(n)`, in one piece."""
@@ -157,6 +182,7 @@ class fork:
         gate = _native.gate(self._home.listen.encode())
         token = (ctypes.c_uint8 * 16)()
         port = _native.gate_port(gate, token)
+        shares = Shares(self._home.listen, bytes(token), self._copies)
         # What is still to be written would be written by every copy.
         sys.stdout.flush()
         sys.stderr.flush()
@@ -164,20 +190,26 @@ class fork:
             number = self._home.fork(self._copies)
         except BaseException:
             _native.gate_close(gate)
+            shares.close()
             self._home.stop()
             raise
         self._number = number
         self._to = (self._home.host.encode(), port, token)
         if number:
             _native.gate_close(gate)
+            shares.close()
+            shares = Asks(self._home.host, shares.port, bytes(token), _REACH)
         else:
             try:
                 self._waiting = _native.receive(gate, _memory.arena, self._copies)
             except BaseException:
+                shares.close()
                 self._home.stop()
                 raise
+            shares.serve()
+        self._shares = shares
         _forked = True
-        return Me(number, self._copies)
+        return Me(number, self._copies, shares)
 
     def __exit__(self, kind, value, trace):
         global _forked
@@ -193,6 +225,7 @@ class fork:
             kind = Error
             raise
         finally:
+            self._shares.close()
             self._home.stop(patience=5.0 if kind is None else 0.0)
             if kind is not None:
                 _native.undo(_memory.arena)

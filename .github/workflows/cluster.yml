@@ -4,7 +4,7 @@ name: cluster
 on:
   workflow_dispatch:
   push:
-    paths: [infra/join, infra/link, infra/pool, infra/test-speed, .github/workflows/cluster.yml]
+    paths: [infra/join, infra/link, infra/pool, infra/test-speed, infra/timeline, .github/workflows/cluster.yml]
 permissions:
   contents: read
   actions: read
@@ -14,13 +14,34 @@ concurrency:
 env:
   STARTED: 8
 jobs:
+  build:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            braidd/target
+          key: fork-static-${{ hashFiles('braidd/Cargo.lock') }}
+      - run: |
+          docker run --rm -u "$(id -u)" -e HOME=/tmp -v "$PWD:/braid" -w /braid rust:1.71-slim-bookworm ./build &
+          (cd braidd && cargo build --release --target x86_64-unknown-linux-gnu)
+          wait $!
+          mkdir linux && cp python/braid/libbraid.so braidd/target/x86_64-unknown-linux-gnu/release/braidd linux/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: linux
+
   server:
     strategy:
       fail-fast: false
       matrix:
         number: [0, 1, 2, 3, 4, 5, 6, 7]
     runs-on: ubuntu-26.04
-    timeout-minutes: 25
+    timeout-minutes: 30
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -42,6 +63,8 @@ jobs:
       - if: steps.met.outputs.role == 'worker'
         run: |
           ls -l /dev/kvm
+          sudo apt-get install -y -qq iperf3 > /dev/null
+          (iperf3 -s > /dev/null 2>&1 &)
           .github/make-room
           infra/join stay
 
@@ -51,8 +74,8 @@ jobs:
           WORKERS: ${{ steps.met.outputs.workers }}
         run: |
           .github/make-room &
-          run=$(gh run list --workflow virtax.yml --branch virtax --status success --limit 1 --json databaseId -q '.[0].databaseId')
-          gh run download "$run" --name linux --dir linux
+          sudo apt-get install -y -qq iperf3 > /dev/null
+          until gh run download ${{ github.run_id }} --name linux --dir linux 2> /dev/null; do sleep 3; done
           chmod +x linux/braidd && mv linux/libbraid.so python/braid/
           wait $!
           infra/pool
@@ -62,7 +85,18 @@ jobs:
           . ~/virtax/env
           echo "::add-mask::$VIRTAX_API_KEY"
           vx node list
-          FORKS=30 infra/test-fork
+          FORKS=${FORKS:-30} infra/test-fork
+      - if: steps.met.outputs.role == 'control'
+        env:
+          WORKERS: ${{ steps.met.outputs.workers }}
+        run: |
+          . ~/virtax/env
+          infra/timeline journals
+      - if: always() && steps.met.outputs.role == 'control'
+        uses: actions/upload-artifact@v4
+        with:
+          name: journals
+          path: journals
       - if: steps.met.outputs.role == 'control'
         run: |
           . ~/virtax/env

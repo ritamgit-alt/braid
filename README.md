@@ -7,8 +7,8 @@ import braid
 
 a = braid.zeros((1000, 1000))
 with braid.fork(8) as me:
-    rows = me.share(1000)
-    a[rows] = work(rows)
+    for row in me.each(1000):
+        a[row] = work(row)
 # The copies are gone, and `a` has everyone's rows.
 ```
 
@@ -16,7 +16,8 @@ There is no job to define, nothing to pickle and no data to send out: every copy
 the program's memory, because it is the program.
 
 **Where this stands (22 December 2026): each copy can be a virtax machine of its own**, forked from the
-one the program runs in. The tests do it on a virtax cluster of one server. Several servers are next.
+one the program runs in, on the same server or on another one of the cluster. The tests do it on a
+cluster of one server and on one of three workers.
 Without virtax the copies are processes on one computer, and the rest works the same.
 
 ## Run it

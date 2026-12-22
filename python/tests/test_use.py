@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import time
 import unittest
 
 import numpy as np
@@ -40,6 +41,69 @@ class Use(Case):
                 for part in (braid.Me.share, braid.Me.stride):
                     got = [i for me in everyone for i in range(n)[part(me, n)]]
                     self.assertEqual(sorted(got), list(range(n)))
+
+    def test_each_turn_of_a_loop_is_done_once_and_quick_copies_do_more(self):
+        turns, who = braid.zeros(200, "i8", sum=True), braid.zeros(200, "i8")
+        names, seen = [f"item {n}" for n in range(7)], braid.zeros(7, "i8", sum=True)
+        for _ in range(3):
+            turns[:] = seen[:] = who[:] = 0
+            with braid.fork(4) as me:
+                for n in me.each(200):
+                    turns[n] += 1
+                    who[n] = me.number
+                    time.sleep(0.01 if me.number == 2 else 0.001)
+                for name in me.each(names, least=3):
+                    seen[names.index(name)] += 1
+            self.assertEqual(turns.tolist(), [1] * 200)
+            self.assertEqual(seen.tolist(), [1] * 7)
+            did = np.bincount(who, minlength=4)
+            self.assertLess(did[2], min(did[0], did[1], did[3]), did)
+
+    def test_a_loop_may_be_empty_or_left_early(self):
+        left, done = braid.zeros(100, "i8", sum=True), braid.zeros(50, "i8", sum=True)
+        with braid.fork(3) as me:
+            for _ in me.each(0):
+                done[:] += 1
+            for n in me.each(range(100)):
+                left[n] += 1
+                break
+            for n in me.each(50):
+                done[n] += 1
+        self.assertEqual((left.sum(), left.max()), (3, 1))
+        self.assertEqual(done.tolist(), [1] * 50)
+
+    def test_copies_that_loop_differently_are_told(self):
+        done = braid.zeros(4)
+        with self.assertRaisesRegex(braid.Error, "don't agree on a loop"):
+            with braid.fork(2) as me:
+                for n in me.each(3 + me.number):
+                    done[n] = 1
+                    time.sleep(0.3)
+        self.assertEqual(done.tolist(), [0] * 4)
+        with self.assertRaises(ValueError), braid.fork(2) as me:
+            me.each(3, least=0)
+
+    def test_nobody_is_given_work_without_the_forks_token(self):
+        import socket
+
+        from braid.shares import Asks, Shares
+
+        shares = Shares("127.0.0.1", b"t" * 16, 2)
+        shares.serve()
+        try:
+            for token, gets in ((b"x" * 16, None), (b"t" * 16, (0, 2))):
+                asks = Asks("127.0.0.1", shares.port, token, 5)
+                self.addCleanup(asks.close)
+                if gets:
+                    self.assertEqual(asks.take(0, 9, 1), gets)
+                else:
+                    with self.assertRaisesRegex(braid.Error, "lost the program"):
+                        asks.take(0, 9, 1)
+            with socket.create_connection(("127.0.0.1", shares.port)) as rude:
+                rude.sendall(b"hello")
+            self.assertEqual(asks.take(0, 9, 1), (2, 3))
+        finally:
+            shares.close()
 
     def test_each_copy_has_random_numbers_of_its_own(self):
         a = braid.zeros((4, 3))

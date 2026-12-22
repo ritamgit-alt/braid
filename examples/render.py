@@ -113,7 +113,7 @@ def main():
     rays = braid.zeros(1, np.int64, sum=True, name="rays")  # <-
     start = time.perf_counter()
     with braid.fork(given.copies) as me:  # <-
-        for row in range(given.height)[me.stride(given.height)]:
+        for row in me.each(given.height):
             picture[row], count = draw(row, given.width, given.height, given.samples, spheres)
             rays += count
     seconds = time.perf_counter() - start

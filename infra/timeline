@@ -1,0 +1,22 @@
+#!/bin/bash
+# What virtax does during three forks into copies on other workers: its logs from every server, in the
+# directory given. It goes on with the machine that infra/test-fork leaves.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+to=$1
+mkdir -p "$to"
+machine=$(vx machine list --json | jq -r '.machines[] | select(.name == "program") | .id')
+for at in $WORKERS; do
+    iperf3 -c "$at" -t 2 -J | jq -r --arg at "$at" '"\($at): \(.end.sum_received.bits_per_second / 1e6 | floor) Mbit/s from here"'
+    iperf3 -c "$at" -t 2 -R -J | jq -r --arg at "$at" '"\($at): \(.end.sum_received.bits_per_second / 1e6 | floor) Mbit/s to here"'
+done
+vx machine exec --no-terminal "$machine" -- sh -c 'free -m; cat /proc/meminfo | grep -E "^(Cached|AnonPages|MemFree)"'
+from=$(date +%s)
+vx machine exec --no-terminal "$machine" --env BRAID_COPIES=machines --env PYTHONPATH=/braid/python -- python3 /braid/infra/many-forks.py 3 3
+until=$(date +%s)
+sudo journalctl -u 'virtax-*' --since "@$from" --until "@$((until + 1))" -o short-precise --no-pager > "$to/control"
+for at in $WORKERS; do
+    WORKERS=$at infra/on-workers sudo journalctl -u 'virtax-*' --since "@$from" --until "@$((until + 1))" -o short-precise --no-pager > "$to/$at"
+done
+infra/on-workers sudo tail -n 14 /var/lib/virtax/services/host/braid/log
+wc -l "$to"/*

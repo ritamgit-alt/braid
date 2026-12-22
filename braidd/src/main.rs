@@ -342,6 +342,7 @@ impl Service {
         program: &str,
     ) -> Result<(), Failure> {
         let name = format!("braid-{number}-{}", &id[..8]);
+        let start = Instant::now();
         let mut boot = None;
         let mut devices = Vec::new();
         for device in &point.shape.devices {
@@ -377,7 +378,9 @@ impl Service {
                 Device::Block(block) => asked.block(block),
             };
         }
+        let disks = start.elapsed().as_millis();
         let machine = asked.await?.id;
+        let made = start.elapsed().as_millis();
         // Known at once, so that it is removed whatever happens next.
         let known = self
             .forks()
@@ -390,9 +393,12 @@ impl Service {
         }
         let handle = self.client.machine(&machine);
         let runs = timeout(START, handle.until(Phase::Running)).await;
-        if !matches!(runs, Ok(Ok(_))) {
-            eprintln!("fork {id}: copy {number} did not start");
-        } else {
+        if let Ok(Ok(runs)) = runs {
+            println!(
+                "fork {id}: copy {number} on {}: disks after {disks} ms, made after {made} ms, ran after {} ms",
+                runs.on.map(|on| on.to_string()).unwrap_or_default(),
+                start.elapsed().as_millis()
+            );
             // It ends here when the machine stops, and also when it is removed.
             let service = self.clone();
             let id = id.to_owned();
@@ -402,6 +408,7 @@ impl Service {
             });
             return Ok(());
         }
+        eprintln!("fork {id}: copy {number} did not start");
         self.ended(id, &machine);
         Ok(())
     }
