@@ -2,13 +2,14 @@
 # Makes one network of servers of GitHub's that run jobs of the same workflow, each behind address
 # translation of its own. The network is WireGuard's; no other server is in between.
 #
-#     infra/join say            writes `here`: how the others reach this one, and its region
+#     infra/join say            writes `here`: how the others reach this one, its region and processor
 #     infra/join meet NEED TELL   reads theirs from said-*/here, picks NEED of them, and links those
 #     infra/join stay           on a worker: waits until the control server is done with it, or gone
 #
-# `meet` prefers servers of one region, as a machine's memory goes between them. It adds to the file TELL
-# role=control, worker or none, at=this server's address, and workers=theirs. All servers read the same
-# and so pick the same.
+# The workers `meet` picks have the same processor, as a running machine can't go on with one that lacks
+# something it uses. Of those it prefers servers of one region, as a machine's memory goes between them.
+# It adds to the file TELL role=control, worker or none, at=this server's address, and workers=theirs. All
+# servers read the same and so pick the same.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 port=51820 net=10.10.0  # not in the 10.64.0.0/10 that virtax gives to machines
@@ -23,19 +24,33 @@ say)
     region=${region,,}
     mapfile -t seen < <(infra/link seen $port)
     [ "${seen[0]}" = "${seen[1]:-}" ] || echo "the port changes with whom it sends to: ${seen[*]}" >&2
-    echo "$region ${seen[0]} $(wg pubkey < ~/link-key) $(cut -d' ' -f1,2 ~/.ssh/id_ed25519.pub)" > here
-    cut -d' ' -f1,2 here
+    cpu=$(lscpu | sed -n 's/^Model name: *//p' | head -1 | tr -s ' ' _)
+    echo "$region ${cpu:-unknown} ${seen[0]} $(wg pubkey < ~/link-key) $(cut -d' ' -f1,2 ~/.ssh/id_ed25519.pub)" > here
+    cut -d' ' -f1-3 here
     ;;
 meet)
     need=$2 tell=$3
-    # The regions with the most servers first.
-    mapfile -t all < <(cat said-*/here | awk '{n[$1]++; line[NR] = $0} END {for (i in line) {split(line[i], it, " "); print n[it[1]], line[i]}}' |
-        sort -k1,1nr -k2 | cut -d' ' -f2- | head -n "$need")
+    # The processor that most servers have first, and of its servers the regions with the most of them.
+    mapfile -t all < <(awk '{line[NR] = $0; cpu[NR] = $2; both[NR] = $1 " " $2; n[$2]++; m[$1 " " $2]++}
+        END {for (i in line) print n[cpu[i]], cpu[i], m[both[i]], line[i]}' said-*/here |
+        sort -k1,1nr -k2,2 -k3,3nr -k4 | cut -d' ' -f4-)
     printf '%s\n' "${all[@]}" | cut -d' ' -f1,2
+    workers=("${all[@]:0:need-1}") rest=("${all[@]:need-1}")
+    if [ "$(printf '%s\n' "${workers[@]}" | cut -d' ' -f2 | sort -u | wc -l)" -ne 1 ]; then
+        echo "no $((need - 1)) of these servers have the same processor: start again" >&2
+        exit 1
+    fi
+    # Any processor will do for the control server. One in the workers' region is best.
+    control=${rest[0]}
+    for it in "${rest[@]}"; do
+        if [ "${it%% *}" = "${workers[0]%% *}" ]; then control=$it; break; fi
+    done
+    all=("$control" "${workers[@]}")
+    echo "picked:" && printf '%s\n' "${all[@]}" | cut -d' ' -f1,2
     mine=$(wg pubkey < ~/link-key) me='' workers=()
     for i in "${!all[@]}"; do
         [ "$i" = 0 ] || workers+=("$net.$((10 + i))")
-        [ "$(cut -d' ' -f3 <<< "${all[i]}")" != "$mine" ] || me=$i
+        [ "$(cut -d' ' -f4 <<< "${all[i]}")" != "$mine" ] || me=$i
     done
     [ -n "$me" ] || { echo "this server is not needed"; echo role=none >> "$tell"; exit 0; }
 
@@ -47,7 +62,7 @@ meet)
     sudo ip address add "$net.$((10 + me))/24" dev wg0
     sudo ip link set wg0 mtu 1420 up
     for i in "${!all[@]}"; do
-        read -r _ where key login <<< "${all[i]}"
+        read -r _ _ where key login <<< "${all[i]}"
         [ "$i" != "$me" ] || continue
         sudo wg set wg0 peer "$key" endpoint "$where" allowed-ips "$net.$((10 + i))/32" persistent-keepalive 5
         # The control server signs in to the workers.
