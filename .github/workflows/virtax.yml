@@ -1,0 +1,30 @@
+name: virtax
+on:
+  push:
+    paths: [infra/**, src/**, tests/**, .github/workflows/virtax.yml]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  machine:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - run: uname -r; nproc; free -m; df -h /; grep -m1 'model name' /proc/cpuinfo
+      - name: Build the tests to run anywhere
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          cargo test --offline --target x86_64-unknown-linux-musl --no-run --test arena --test patch --message-format json |
+            jq -r 'select(.profile.test == true) | .executable // empty' > programs
+          cat programs
+          mkdir built && for it in $(cat programs); do cp "$it" "built/$(basename "$it" | sed 's/-[0-9a-f]*$//')"; done
+      - run: infra/up
+      - run: |
+          . ~/virtax/env
+          echo "::add-mask::$VIRTAX_API_KEY"
+          infra/test-machine "$PWD"/built/*
+      - if: failure()
+        run: sudo journalctl -u 'virtax-*' -n 150 --no-pager

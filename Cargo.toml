@@ -2,6 +2,7 @@
 name = "braid"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.71"
 description = "Fork a running program into many virtax machines, and merge their memory back into it."
 publish = false
 

@@ -1,0 +1,61 @@
+#!/bin/bash
+# Runs Braid's memory tests in a virtax machine and in forks of it, and times the forks.
+# The arguments are test programs that need nothing of the system they run on.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+id() { jq -r .id; }
+now() { date +%s%3N; }
+in_it() { vx machine exec --no-terminal "$@"; }
+
+net=$(vx network create --name test --json | id)
+start=$(now)
+boot=$(vx disk from-image docker.io/library/python:3.12-slim --name test-boot --json | id)
+vx disk wait "$boot"
+echo "the image took $(($(now) - start)) ms"
+start=$(now)
+machine=$(vx machine create "$boot" --name parent --memory 1G --net "eth0=$net" --wait --json -- sleep infinity | id)
+echo "the machine took $(($(now) - start)) ms"
+in_it "$machine" -- uname -r
+
+for program in "$@"; do
+    vx machine fs write "$machine" "/$(basename "$program")" --input "$program" --mode 755
+done
+run_all() {
+    for program in "${@:2}"; do in_it "$1" -- "/$(basename "$program")" --test-threads 1; done
+}
+echo "== in a machine"
+run_all "$machine" "$@"
+
+vx machine fs write "$machine" /watch.py --input watch.py
+in_it "$machine" -- sh -c 'setsid python3 /watch.py > /watch.log 2>&1 < /dev/null &'
+sleep 1
+
+echo "== forks"
+start=$(now)
+point=$(vx machine capture "$machine" --name test --json | id)
+echo "capture answered after $(($(now) - start)) ms"
+vx point wait "$point"
+echo "the point was ready after $(($(now) - start)) ms"
+frozen=$(vx point get "$point" --json | jq -r '.disks[] | select(.name == "boot") | .disk')
+fork() {
+    local copy
+    copy=$(vx disk copy "$frozen" --name "copy-$1" --json | id)
+    vx disk wait "$copy" > /dev/null
+    echo "copy $1: its disk was there after $(($(now) - start)) ms" >&2
+    vx machine create "$copy" --point "$point" --name "copy-$1" --net "eth0=$net" --wait --json | id
+    echo "copy $1: it ran after $(($(now) - start)) ms" >&2
+}
+for n in 1 2 3; do fork $n > "/tmp/copy-$n" & done
+wait
+sleep 1
+echo "== what the parent saw"; in_it "$machine" -- cat /watch.log /watched
+for n in 1 2 3; do echo "== what copy $n saw"; in_it "$(cat /tmp/copy-$n)" -- cat /watch.log /watched; done
+
+echo "== in a fork"
+run_all "$(cat /tmp/copy-1)" "$@"
+
+for it in "$machine" $(cat /tmp/copy-?); do vx machine stop "$it" --force --wait > /dev/null; vx machine remove "$it" --disks all > /dev/null; done
+vx point remove "$point"
+vx network remove "$net"
+echo "== left behind"; vx machine list; vx disk list; vx point list
