@@ -1,0 +1,30 @@
+name: braidd
+on:
+  push:
+    paths: [braidd/**, .github/workflows/braidd.yml]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    defaults:
+      run:
+        working-directory: braidd
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            braidd/target
+          key: braidd-${{ hashFiles('braidd/Cargo.toml', 'braidd/Cargo.lock') }}
+      - run: cargo clippy --all-targets -- -D warnings
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lock
+          path: braidd/Cargo.lock

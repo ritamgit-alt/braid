@@ -1,0 +1,359 @@
+//! Forks the machine that asks for it, tells every copy which one it is, and removes the copies.
+//!
+//! It runs on every worker as a virtax host service, so machines reach it at one address. A caller
+//! sends one line on a connection of its own and gets one line back:
+//!
+//! | The program says | It hears |
+//! |-|-|
+//! | `fork ID COPIES` | `ok`, once the fork is under way |
+//! | `who ID`   | `wait`, or `you NUMBER ADDRESS`: 0 is the program itself, and the address is its |
+//! | `ended ID` | `ended` and the numbers of the copies whose machines are gone |
+//! | `done ID`  | `ok`: a copy has nothing more to do, and its machine goes |
+//! | `end ID`   | `ok`: the program is done with the fork, and all of it goes |
+//!
+//! or `no` and why. The program picks the ID, 32 hex digits. The machine can be frozen at any moment
+//! after it asked, so a copy may wake without ever having heard an answer, and has to know what to
+//! ask for.
+//!
+//! Nobody says who they are. The worker knows which machine a packet's address belongs to, and
+//! virtax lets no machine send from another's.
+
+use std::collections::HashMap;
+use std::error::Error;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream, UnixStream};
+use tokio::time::{sleep, timeout};
+use virtax::{Block, Client, Device, MachineId, Net, Phase, PointId, PointState, RemoveDisks};
+
+const PORT: u16 = 7077;
+const MOST_COPIES: u32 = 64;
+/// A fork that nobody ended is removed after this long.
+const LONGEST: Duration = Duration::from_secs(60 * 60);
+/// How long a copy may take to run once it is asked for.
+const START: Duration = Duration::from_secs(60);
+/// What the machines and disks of a fork are labelled with. The value is the fork's ID.
+const LABEL: &str = "braid-fork";
+
+type Failure = Box<dyn Error + Send + Sync>;
+
+struct Fork {
+    parent: MachineId,
+    address: IpAddr,
+    state: State,
+    point: Option<PointId>,
+    copies: HashMap<MachineId, Copy>,
+}
+
+#[derive(Clone, PartialEq)]
+enum State {
+    /// The program's memory is not known to be kept yet, so an answer to the program could still
+    /// end up in the copies' memory too.
+    Capturing,
+    Forked,
+    Failed(String),
+}
+
+struct Copy {
+    number: u32,
+    ended: bool,
+}
+
+struct Service {
+    client: Client,
+    worker: tonic::transport::Channel,
+    forks: Mutex<HashMap<String, Fork>>,
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Failure> {
+    let given = |name: &str| std::env::args().find_map(|it| it.strip_prefix(name).map(str::to_owned));
+    let listen: IpAddr = given("--listen=").ok_or("no --listen=")?.parse()?;
+    let socket = given("--worker=").ok_or("no --worker=")?;
+    let worker = tonic::transport::Endpoint::from_static("http://worker").connect_with_connector_lazy(
+        tower::service_fn(move |_| {
+            let socket = socket.clone();
+            async move { UnixStream::connect(socket).await.map(hyper_util::rt::TokioIo::new) }
+        }),
+    );
+    // From VIRTAX_API and VIRTAX_API_KEY, which the cluster's file sets.
+    let client = Client::from_env().await?;
+    let service = Arc::new(Service { client, worker, forks: Mutex::default() });
+    let listener = TcpListener::bind((listen, PORT)).await?;
+    println!("braidd listens on {listen}:{PORT}");
+    loop {
+        match listener.accept().await {
+            Ok((stream, caller)) => {
+                let service = service.clone();
+                tokio::spawn(async move {
+                    // A caller that says nothing, or is frozen for good, is let go.
+                    let _ = timeout(Duration::from_secs(5), service.serve(stream, caller)).await;
+                });
+            }
+            Err(error) => {
+                eprintln!("cannot take a connection: {error}");
+                sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+impl Service {
+    fn forks(&self) -> MutexGuard<'_, HashMap<String, Fork>> {
+        self.forks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn serve(self: Arc<Self>, mut stream: TcpStream, caller: SocketAddr) -> Result<(), Failure> {
+        let mut line = String::new();
+        let (read, mut write) = stream.split();
+        BufReader::new(read.take(100)).read_line(&mut line).await?;
+        let answer = match self.answer(line.trim_end(), caller.ip()).await {
+            Ok(answer) => answer,
+            Err(error) => format!("no {}", error.to_string().replace('\n', " ")),
+        };
+        write.write_all(format!("{answer}\n").as_bytes()).await?;
+        Ok(())
+    }
+
+    async fn answer(self: &Arc<Self>, line: &str, address: IpAddr) -> Result<String, Failure> {
+        let words: Vec<&str> = line.split(' ').collect();
+        let (what, id) = match words[..] {
+            [what, id, ..] if id.len() == 32 && id.bytes().all(|it| it.is_ascii_hexdigit()) => (what, id),
+            _ => return Err("there is no such question".into()),
+        };
+        let caller = self.who_is(address).await?;
+        if what == "fork" {
+            let copies = words.get(2).ok_or("how many copies?")?.parse()?;
+            return self.fork(id, copies, caller, address);
+        }
+
+        let mut forks = self.forks();
+        let Some(fork) = forks.get_mut(id) else {
+            // Ended already, and that is what they want.
+            return match what {
+                "end" | "done" => Ok("ok".into()),
+                _ => Err("there is no such fork".into()),
+            };
+        };
+        let number = match fork.copies.get(&caller) {
+            _ if caller == fork.parent => Some(0),
+            Some(copy) => Some(copy.number),
+            None => None,
+        };
+        match (what, number) {
+            ("who", None) => Ok("wait".into()),
+            ("who", Some(number)) => match &fork.state {
+                State::Failed(why) => Err(why.clone().into()),
+                State::Capturing => Ok("wait".into()),
+                State::Forked => Ok(format!("you {number} {}", fork.address)),
+            },
+            ("ended", Some(0)) => {
+                if let State::Failed(why) = &fork.state {
+                    return Err(why.clone().into());
+                }
+                let ended = fork.copies.values().filter(|copy| copy.ended);
+                Ok(ended.fold("ended".into(), |all, copy| format!("{all} {}", copy.number)))
+            }
+            ("end", Some(0)) => {
+                let fork = forks.remove(id).ok_or("there is no such fork")?;
+                tokio::spawn(self.clone().clean(id.into(), fork));
+                Ok("ok".into())
+            }
+            ("done", Some(1..)) => {
+                if let Some(copy) = fork.copies.get_mut(&caller) {
+                    copy.ended = true;
+                }
+                let service = self.clone();
+                tokio::spawn(async move { service.remove(&caller).await });
+                Ok("ok".into())
+            }
+            _ => Err("that is not for you to ask".into()),
+        }
+    }
+
+    /// The machine on this worker that has the address.
+    async fn who_is(&self, address: IpAddr) -> Result<MachineId, Failure> {
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct WhoIsRequest {
+            #[prost(string, tag = "1")]
+            address: String,
+        }
+        /// Of all that the worker says, only this is needed.
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct Placed {
+            #[prost(string, tag = "1")]
+            id: String,
+        }
+        let mut worker = tonic::client::Grpc::new(self.worker.clone());
+        worker.ready().await?;
+        let request = tonic::Request::new(WhoIsRequest { address: address.to_canonical().to_string() });
+        let path = tonic::codegen::http::uri::PathAndQuery::from_static("/virtax.cluster.Hosted/WhoIs");
+        let codec = tonic_prost::ProstCodec::<WhoIsRequest, Placed>::default();
+        let answer = worker.unary(request, path, codec).await.map_err(|status| status.message().to_owned())?;
+        Ok(MachineId::from(answer.into_inner().id))
+    }
+
+    fn fork(self: &Arc<Self>, id: &str, copies: u32, parent: MachineId, address: IpAddr) -> Result<String, Failure> {
+        if !(2..=MOST_COPIES).contains(&copies) {
+            return Err(format!("a fork has 2 to {MOST_COPIES} copies").into());
+        }
+        let mut forks = self.forks();
+        if let Some(fork) = forks.get(id) {
+            // It did not hear the answer, and asks again.
+            return if fork.parent == parent { Ok("ok".into()) } else { Err("this ID is taken".into()) };
+        }
+        if forks.values().any(|fork| fork.parent == parent) {
+            return Err("this machine is being forked already".into());
+        }
+        if forks.values().any(|fork| fork.copies.contains_key(&parent)) {
+            return Err("a copy can't fork".into());
+        }
+        let fork = Fork { parent, address, state: State::Capturing, point: None, copies: HashMap::new() };
+        forks.insert(id.into(), fork);
+        let (service, id) = (self.clone(), id.to_owned());
+        tokio::spawn(async move {
+            if let Err(error) = service.clone().make(&id, copies).await {
+                eprintln!("fork {id}: {error}");
+                if let Some(fork) = service.forks().get_mut(&id) {
+                    fork.state = State::Failed(error.to_string());
+                }
+            }
+            sleep(LONGEST).await;
+            let left = service.forks().remove(&id);
+            if let Some(fork) = left {
+                eprintln!("fork {id}: nobody ended it");
+                service.clean(id, fork).await;
+            }
+        });
+        Ok("ok".into())
+    }
+
+    async fn make(self: Arc<Self>, id: &str, copies: u32) -> Result<(), Failure> {
+        let ended = || Failure::from("the fork was ended");
+        let parent = self.forks().get(id).ok_or_else(ended)?.parent.clone();
+        let point = self.client.machine(&parent).capture().name(format!("braid {id}")).label(LABEL, id).await?;
+        // Known at once, so that it is removed whatever happens next.
+        let known = self.forks().get_mut(id).map(|fork| fork.point = Some(point.id.clone())).is_some();
+        if !known {
+            self.client.point(&point.id).remove().await?;
+            return Err(ended());
+        }
+        let point = self.client.point(&point.id).ready().await?;
+        if let PointState::Failed { why } = &point.state {
+            return Err(format!("the machine's memory could not be kept: {why}").into());
+        }
+        // From here on nothing the program hears can be in the copies' memory.
+        self.forks().get_mut(id).ok_or_else(ended)?.state = State::Forked;
+
+        let point = Arc::new(point);
+        let mut making = tokio::task::JoinSet::new();
+        for number in 1..copies {
+            let (service, id, point) = (self.clone(), id.to_owned(), point.clone());
+            making.spawn(async move { service.copy(&id, number, &point).await });
+        }
+        while let Some(made) = making.join_next().await {
+            made??;
+        }
+        Ok(())
+    }
+
+    /// Makes one copy of the machine, and watches it from then on.
+    async fn copy(self: Arc<Self>, id: &str, number: u32, point: &virtax::Point) -> Result<(), Failure> {
+        let name = format!("braid-{number}-{}", &id[..8]);
+        let mut boot = None;
+        let mut devices = Vec::new();
+        for device in &point.shape.devices {
+            match device {
+                Device::Net(net) => {
+                    devices.push(Device::Net(Net::new(&net.name, net.network.clone()).egress(net.egress.clone())));
+                }
+                Device::Block(block) => {
+                    let frozen = point.disk(&block.name).ok_or("a disk of the machine is not in its point")?;
+                    let disk = self.client.disk(frozen).copy().name(&name).label(LABEL, id).wait().await?;
+                    if block.is_boot() {
+                        boot = Some(disk.id);
+                    } else {
+                        let mut copy = Block::new(&block.name, disk.id);
+                        copy.mount_at = block.mount_at.clone();
+                        devices.push(Device::Block(copy));
+                    }
+                }
+                _ => return Err(format!("Braid can't copy the device {}", device.name()).into()),
+            }
+        }
+        let boot = boot.ok_or("the machine has no boot disk")?;
+        let mut asked = self.client.machines().create_from_point(&point.id, &boot).name(&name).label(LABEL, id);
+        for device in devices {
+            asked = match device {
+                Device::Net(net) => asked.net(net),
+                Device::Block(block) => asked.block(block),
+                _ => asked,
+            };
+        }
+        let machine = asked.await?.id;
+        // Before it runs, so that it hears its number the first time it asks.
+        let known = self
+            .forks()
+            .get_mut(id)
+            .map(|fork| fork.copies.insert(machine.clone(), Copy { number, ended: false }))
+            .is_some();
+        if !known {
+            self.remove(&machine).await;
+            return Ok(());
+        }
+        let handle = self.client.machine(&machine);
+        let runs = timeout(START, handle.until(Phase::Running)).await;
+        if !matches!(runs, Ok(Ok(_))) {
+            eprintln!("fork {id}: copy {number} did not start");
+        } else {
+            // It ends here when the machine stops, and also when it is removed.
+            let service = self.clone();
+            let id = id.to_owned();
+            tokio::spawn(async move {
+                let _ = service.client.machine(&machine).until(Phase::Stopped).await;
+                service.ended(&id, &machine);
+            });
+            return Ok(());
+        }
+        self.ended(id, &machine);
+        Ok(())
+    }
+
+    fn ended(&self, id: &str, machine: &MachineId) {
+        if let Some(copy) = self.forks().get_mut(id).and_then(|fork| fork.copies.get_mut(machine)) {
+            copy.ended = true;
+        }
+    }
+
+    async fn clean(self: Arc<Self>, id: String, fork: Fork) {
+        let mut going = tokio::task::JoinSet::new();
+        for machine in fork.copies.into_keys() {
+            let service = self.clone();
+            going.spawn(async move { service.remove(&machine).await });
+        }
+        while going.join_next().await.is_some() {}
+        if let Some(point) = fork.point {
+            if let Err(error) = self.client.point(&point).remove().await {
+                eprintln!("fork {id}: its point stays: {error}");
+            }
+        }
+    }
+
+    /// Ends a copy's machine and removes it with its disks.
+    async fn remove(&self, machine: &MachineId) {
+        let mut why = String::new();
+        for turn in 0..20 {
+            let handle = self.client.machine(machine);
+            let _ = timeout(START, handle.stop().force().wait().into_future()).await;
+            match handle.remove().disks(RemoveDisks::All).await {
+                Ok(_) | Err(virtax::Error::Missing(_)) => return,
+                Err(error) => why = error.to_string(),
+            }
+            sleep(Duration::from_millis(50 * (turn + 1))).await;
+        }
+        eprintln!("the machine {machine} stays: {why}");
+    }
+}
