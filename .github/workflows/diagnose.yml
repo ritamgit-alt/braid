@@ -9,38 +9,52 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        system: [ubuntu-26.04, ubuntu-24.04]
-    runs-on: ${{ matrix.system }}
-    timeout-minutes: 9
+        umask: ["077", "022"]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
-      - run: infra/up
-      - name: Boot machines of several shapes
+      - run: UMASK=${{ matrix.umask }} infra/up
+      - name: Look at a machine while it boots
         run: |
           . ~/virtax/env
           echo "::add-mask::$VIRTAX_API_KEY"
           set +e
-          lscpu | grep -E 'Model name|Hypervisor|Virtualization|^CPU\(s\)|Thread'
+          lscpu | grep -E 'Model name|^CPU\(s\)'; free -m
           net=$(vx network create --name try --json | jq -r .id)
-          for image in busybox:1.37 python:3.12-slim; do
-            boot=$(vx disk from-image docker.io/library/$image --name $image --json | jq -r .id)
-            vx disk wait "$boot" > /dev/null 2>&1
-            for shape in "1 512M" "1 1G" "2 1G"; do
-              read -r cpus memory <<< "$shape"
-              copy=$(vx disk copy "$boot" --name copy --json | jq -r .id); vx disk wait "$copy" > /dev/null 2>&1
-              start=$(date +%s%3N)
-              machine=$(vx machine create "$copy" --name "try" --cpus $cpus --memory $memory --net "eth0=$net" --json -- sleep 86400 | jq -r .id)
-              timeout 30 vx machine wait "$machine" running > /dev/null 2>&1
-              ended=$?
-              echo "== $image, $shape: $([ $ended = 0 ] && echo runs || echo STUCK) after $(($(date +%s%3N) - start)) ms"
-              if [ $ended != 0 ]; then
-                vx machine get "$machine"
-                echo "-- its console"; timeout 4 vx machine console "$machine" < /dev/null 2>&1 | tail -60
-              fi
-              vx machine stop "$machine" --force --wait > /dev/null 2>&1
+          boot=$(vx disk from-image docker.io/library/busybox:1.37 --name boot --json | jq -r .id)
+          vx disk wait "$boot" > /dev/null 2>&1
+          printf '\0\0\0\0\0' > empty
+          listen() {
+            for it in $(sudo find /run/virtax -name '*.sock' -path '*vmm*'); do
+              name=$(basename "$it"); [ -e "heard-$name" ] && continue
+              touch "heard-$name"
+              sudo timeout 50 curl -sN --http2-prior-knowledge --unix-socket "$it" -H 'content-type: application/grpc' -H 'te: trailers' \
+                --data-binary @empty http://localhost/virtax.vmm.Vmm/Console >> "heard-$name" 2>> "heard-$name" &
             done
-          done
+          }
+          echo "== sockets before"; sudo find /run/virtax -name '*.sock'
+          listen
+          start=$(date +%s%3N)
+          machine=$(vx machine create "$boot" --name try --cpus 1 --memory 512M --net "eth0=$net" --json -- sleep 86400 | jq -r .id)
+          for _ in $(seq 20); do listen; sleep 0.1; done
+          timeout 25 vx machine wait "$machine" running > /dev/null 2>&1
+          ended=$?
+          echo "== umask ${{ matrix.umask }}: $([ $ended = 0 ] && echo runs || echo STUCK) after $(($(date +%s%3N) - start)) ms"
+          echo "== its boot messages"; for it in heard-*; do echo "-- $it $(stat -c %s "$it")"; strings -n 3 "$it" | tail -80; done
+          echo "== its threads"
+          top -H -b -n 2 -d 2 -w 160 | awk '/^top/ {n++} n == 2' | head -25
+          for pid in $(pgrep -f vmm); do echo "-- $pid $(tr '\0' ' ' < /proc/$pid/cmdline | cut -c1-150)"; for task in $(sudo ls /proc/$pid/task); do echo "$(cat /proc/$pid/task/$task/comm): $(sudo head -4 /proc/$pid/task/$task/stack | sed 's/\[<0>\] //; s/+.*//' | tr '\n' ' ')"; done; done
+          echo "== why it leaves the processor, over 2 s"
+          sudo bash -c '
+            cd /sys/kernel/tracing && echo 20000 > buffer_size_kb
+            echo 1 > events/kvm/kvm_exit/enable; echo 1 > events/kvm/kvm_page_fault/enable; sleep 2; echo 0 > events/kvm/enable
+            cat trace' > trace
+          grep -c kvm_exit trace
+          grep kvm_exit trace | sed -E 's/.*reason ([A-Za-z0-9_]+).*/\1/' | sort | uniq -c | sort -rn | head -12
+          grep kvm_exit trace | sed -E 's/.*reason ([A-Za-z0-9_]+) rip (0x[0-9a-f]+).*/\1 \2/' | sort | uniq -c | sort -rn | head -20
+          grep -v '^#' trace | tail -12 | cut -c1-220
           echo "== the worker said"
-          sudo journalctl -u virtax-worker --no-pager -o cat | grep -vE 'INFO' | tail -60
-          sudo ls -la /var/lib/virtax /var/lib/virtax/machines 2>/dev/null | head -40
-          sudo dmesg | grep -iE 'kvm|virtax' | tail -20
+          sudo journalctl -u virtax-worker --no-pager -o cat | sed 's/\x1b\[[0-9;]*m//g' | tail -60 | cut -c1-330
+          sudo dmesg | tail -15
+          free -m; cat /proc/pressure/*; sudo find /var/lib/virtax/worker -maxdepth 3 | head -30 | xargs sudo ls -ld

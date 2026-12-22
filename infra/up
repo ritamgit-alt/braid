@@ -14,7 +14,7 @@ home=${VIRTAX_HOME:-$HOME/virtax}
 releases=https://storage.googleapis.com/virtax-releases
 
 ls -l /dev/kvm
-umask 077
+umask "${UMASK:-077}"
 mkdir -p "$home" ~/.ssh
 cd "$home"
 
