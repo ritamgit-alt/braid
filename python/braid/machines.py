@@ -53,6 +53,9 @@ class Machines:
         self._ended, self._looked, self._away = frozenset(), 0.0, None
         self.host = "127.0.0.1"
         self._forked, self._patience, self._only = False, PATIENCE, None
+        #: How often this copy was lost before.
+        self.life = 0
+        self._wanted = {}
 
     def _talk(self, line, seconds):
         with socket.create_connection((SERVICE, PORT), timeout=seconds) as it:
@@ -81,8 +84,11 @@ class Machines:
             time.sleep(pause)
             seconds, pause = min(2 * seconds, 2), min(2 * pause, 0.2)
 
-    def fork(self, copies):
-        """Returns 0 in the program itself, and in each copy its number, from 1."""
+    def fork(self, copies, again=0):
+        """Returns 0 in the program itself, and in each copy its number, from 1.
+
+        The service can make each copy `again`, however often, for as long as the fork is not over.
+        """
         if copies == 1:
             return 0
         self._be_the_only_one()
@@ -138,7 +144,8 @@ class Machines:
                 if time.monotonic() > until:
                     raise NoAnswer(error) from None
             if word == "you":
-                number, self.host = rest.split(" ")
+                number, self.host, life = rest.split(" ")
+                self.life = int(life)
                 return int(number)
             if time.monotonic() > until:
                 raise Error(f"the machine was not forked within {PATIENCE} seconds")
@@ -148,6 +155,9 @@ class Machines:
         """The copies that are no more."""
         if self._forked and time.monotonic() - self._looked > 0.25:
             try:
+                # Said each time, as a service that crashed and is back may have forgotten.
+                for number, life in self._wanted.items():
+                    self._ask("again", f"{number} {life}", seconds=0.5)
                 self._ended = frozenset(map(int, self._ask("ended", seconds=0.5)[1].split()))
                 self._away = None
             except OSError as error:
@@ -157,6 +167,12 @@ class Machines:
                     raise NoAnswer(error) from None
             self._looked = time.monotonic()
         return self._ended.__contains__
+
+    def again(self, number, life):
+        """Makes this copy once more from where all of them began. It is asked for with the next `ended`."""
+        self._wanted[number] = life
+        self._ended -= {number}
+        self._looked = 0.0
 
     def here(self):
         """Says that this program still wants the fork. Without a word for long the service ends it."""

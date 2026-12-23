@@ -39,7 +39,7 @@ class Service(socketserver.ThreadingTCPServer):
             else:
                 self.id, answer = id, "ok"
         elif id == self.id:
-            answer = f"you {machine} 10.0.0.1" if self.frozen else "wait"
+            answer = f"you {machine} 10.0.0.1 0" if self.frozen else "wait"
         request.sendall(f"{answer}\n".encode())
 
 
@@ -144,7 +144,7 @@ class Freezes(Case):
                 if self.away:
                     raise ConnectionRefusedError("connection refused")
                 self.said.append(line.split()[0])
-                return {"fork": "ok\n", "who": "you 0 10.0.0.1\n", "ended": "ended 2\n"}.get(line.split()[0], "ok\n")
+                return {"fork": "ok\n", "who": "you 0 10.0.0.1 0\n", "ended": "ended 2\n"}.get(line.split()[0], "ok\n")
 
         home = Restarts()
         self.assertEqual(home.fork(3), 0)
@@ -165,6 +165,36 @@ class Freezes(Case):
         home.stop(True)
         self.assertGreater(time.monotonic() - start, 0.4)
         self.assertEqual(home.said, ["fork", "who", "ended", "end"])
+
+    def test_a_lost_copy_is_asked_for_until_the_service_hears_it(self):
+        class Service(Machines):
+            away, said, gone = False, [], {2}
+
+            def _talk(self, line, seconds):
+                what, _, *more = line.split()
+                if self.away:
+                    raise ConnectionRefusedError("connection refused")
+                self.said.append(" ".join([what, *more]))
+                if what == "again":
+                    self.gone.discard(int(more[0]))
+                gone = " ".join(map(str, sorted(self.gone)))
+                return {"who": "you 0 10.0.0.1 0\n", "ended": f"ended {gone}\n"}.get(what, "ok\n")
+
+        home = Service()
+        home.fork(4, 2)
+        self.assertTrue(home.ended()(2))
+        home.away = True
+        home.again(2, 1)
+        for _ in range(3):
+            home._looked = 0
+            self.assertFalse(home.ended()(2), "it was asked for, so it is not known to be lost again")
+        home.away = False
+        home._looked = 0
+        self.assertFalse(home.ended()(2))
+        home._looked = 0
+        home.ended()
+        self.assertEqual(home.said, ["fork 4", "who", "ended"] + 2 * ["again 2 1", "ended"])
+        home.stop(True)
 
 
 if __name__ == "__main__":

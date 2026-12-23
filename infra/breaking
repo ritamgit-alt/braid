@@ -18,7 +18,12 @@ there() {
     vx disk list --json | jq -r '.disks[] | "disk \(.name)"'
 }
 clean() { [ "$(there | sort)" = $'disk fork-boot\nmachine program' ]; }
-copy() { vx machine list --json | jq -r --arg name "braid-$1-" '.machines[] | select((.name | startswith($name)) and .phase == "running") | .id' | tail -1; }
+# The machine of copy $1, or of its life $2 if it was lost before. A name is braid-NUMBER-FORK or braid-NUMBER-FORK-LIFE.
+copy() {
+    vx machine list --json | jq -r --arg name "^braid-$1-[0-9a-f]{8}${2:+-$2}\$" \
+        '.machines[] | select((.name | test($name)) and .phase == "running") | .id' | tail -1
+}
+runs() { [ -n "$(copy "$@")" ]; }
 said() { infra/on-workers sudo cat $log | grep -c "$1" || true; }
 
 # break_it WHAT COMES WITHIN WORK AT COMMAND...: COMMAND is run once the program that works for WORK seconds
@@ -27,7 +32,7 @@ break_it() {
     local what=$1 comes=$2 within=$3 work=$4 at=$5 broken; shift 5
     echo "== $what"
     within 45 listens || fail "the service does not come back"
-    in_it python3 /braid/infra/ends.py $copies "$work" > /tmp/ends 2>&1 &
+    in_it python3 /braid/infra/ends.py $copies "$work" ${again:-} > /tmp/ends 2>&1 &
     local program=$!
     within 30 grep -q "$at" /tmp/ends || { cat /tmp/ends; fail "the program did not get there"; }
     "$@"

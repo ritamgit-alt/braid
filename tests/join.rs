@@ -37,7 +37,7 @@ fn home(copies: u32) -> Home {
 }
 
 fn head(token: [u8; 16], copy: u32, kind: u8, len: u64) -> Vec<u8> {
-    [b"BRJ1".as_slice(), &token, &copy.to_le_bytes(), &[kind], &len.to_le_bytes()].concat()
+    [b"BRJ2".as_slice(), &token, &copy.to_le_bytes(), &[kind], &len.to_le_bytes(), &0u32.to_le_bytes()].concat()
 }
 
 #[test]
@@ -48,7 +48,7 @@ fn every_report_arrives_whole() {
             .map(|copy| {
                 let report = Report::Done(patch(copy, round * 100 + u64::from(copy)));
                 let (at, token) = (home.at, home.token);
-                (report.clone(), thread::spawn(move || send(at, token, copy, &report, LONG)))
+                (report.clone(), thread::spawn(move || send(at, token, copy, 0, &report, LONG)))
             })
             .collect();
         assert_eq!(home.waiting.wait(LONG), []);
@@ -89,7 +89,7 @@ fn strangers_and_broken_reports_change_nothing() {
     assert_eq!(home.waiting.wait(Duration::from_millis(300)), [1, 2]);
     // And the gate still works.
     for copy in [2, 1] {
-        send(home.at, home.token, copy, &Report::Done(patch(copy, 5)), LONG).unwrap();
+        send(home.at, home.token, copy, 0, &Report::Done(patch(copy, 5)), LONG).unwrap();
     }
     assert_eq!(home.waiting.wait(LONG), []);
     assert_eq!(home.waiting.finish(), [1, 2].map(|copy| Some(Report::Done(patch(copy, 5)))));
@@ -101,7 +101,7 @@ fn a_copy_that_hangs_holds_up_no_other() {
     let mut hangs = TcpStream::connect(home.at).unwrap();
     hangs.write_all(&head(home.token, 1, 0, 1_000)).unwrap();
     let start = Instant::now();
-    send(home.at, home.token, 2, &Report::Done(patch(2, 9)), LONG).unwrap();
+    send(home.at, home.token, 2, 0, &Report::Done(patch(2, 9)), LONG).unwrap();
     assert!(start.elapsed() < Duration::from_secs(5));
     assert_eq!(home.waiting.wait(Duration::from_millis(50)), [1]);
 }
@@ -110,7 +110,7 @@ fn a_copy_that_hangs_holds_up_no_other() {
 fn the_first_report_stands_when_a_copy_sends_again() {
     let home = home(2);
     for seed in [1, 2] {
-        send(home.at, home.token, 1, &Report::Done(patch(1, seed)), LONG).unwrap();
+        send(home.at, home.token, 1, 0, &Report::Done(patch(1, seed)), LONG).unwrap();
     }
     assert_eq!(home.waiting.finish(), [Some(Report::Done(patch(1, 1)))]);
 }
@@ -122,7 +122,7 @@ fn a_failure_ends_the_wait_and_keeps_its_message() {
     let start = Instant::now();
     let copy = thread::spawn(move || {
         // Longer than what is kept, and cut in the middle of a letter.
-        send(at, token, 2, &Report::Failed(format!("x{}", "é".repeat(40_000))), LONG)
+        send(at, token, 2, 0, &Report::Failed(format!("x{}", "é".repeat(40_000))), LONG)
     });
     assert_eq!(home.waiting.wait(LONG), [], "copies 1 and 3 are not waited for");
     assert!(start.elapsed() < Duration::from_secs(5));
@@ -142,7 +142,7 @@ fn a_copy_gives_up_when_nobody_is_there() {
     let token = gate.token();
     drop(gate);
     let start = Instant::now();
-    assert!(send(at, token, 1, &Report::Failed(String::new()), Duration::from_millis(300)).is_err());
+    assert!(send(at, token, 1, 0, &Report::Failed(String::new()), Duration::from_millis(300)).is_err());
     assert!(start.elapsed() < Duration::from_secs(5));
 }
 
@@ -150,8 +150,52 @@ fn a_copy_gives_up_when_nobody_is_there() {
 fn a_copy_gives_up_soon_when_nobody_listens_any_more() {
     let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let start = std::time::Instant::now();
-    let sent = send(closed, [7; 16], 1, &Report::Failed(String::new()), Duration::from_secs(60));
+    let sent = send(closed, [7; 16], 1, 0, &Report::Failed(String::new()), Duration::from_secs(60));
     assert_eq!(sent.unwrap_err().kind(), std::io::ErrorKind::ConnectionRefused);
     let took = start.elapsed();
     assert!(took >= Duration::from_secs(1) && took < Duration::from_secs(10), "it took {took:?}");
+}
+
+#[test]
+fn of_a_copy_made_again_only_the_latest_life_counts() {
+    let home = home(3);
+    let say = |copy, life, seed| send(home.at, home.token, copy, life, &Report::Done(patch(copy, seed)), LONG);
+    assert_eq!(home.waiting.again(1), Some(1));
+    assert_eq!(home.waiting.again(1), Some(2));
+    for life in [0, 1, 3] {
+        // It is told so, and does not try again until `LONG` is over.
+        let start = Instant::now();
+        assert_eq!(say(1, life, 7).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+    let failed = Report::Failed("from long ago".into());
+    assert!(send(home.at, home.token, 1, 1, &failed, LONG).is_err());
+    assert!(!home.waiting.failed());
+    assert_eq!(home.waiting.wait(Duration::from_millis(50)), [1, 2]);
+    say(2, 0, 5).unwrap();
+    assert_eq!(home.waiting.again(2), None, "it has reported, so it is not lost");
+    say(1, 2, 8).unwrap();
+    assert_eq!((home.waiting.again(0), home.waiting.again(3)), (None, None));
+    assert_eq!(home.waiting.wait(LONG), []);
+    let got = home.waiting.finish();
+    assert_eq!(got, [Some(Report::Done(patch(1, 8))), Some(Report::Done(patch(2, 5)))]);
+}
+
+#[test]
+fn a_copy_that_reports_while_it_is_given_up_is_taken_once_or_not_at_all() {
+    let mut taken = 0;
+    for round in 0..200 {
+        let home = home(2);
+        let (at, token) = (home.at, home.token);
+        let first = thread::spawn(move || send(at, token, 1, 0, &Report::Done(patch(1, 1)), LONG));
+        thread::sleep(Duration::from_micros(round * 40));
+        let again = home.waiting.again(1);
+        let heard = first.join().unwrap();
+        // The copy, the parent and the reports agree on which of the two it was.
+        assert_eq!(heard.is_ok(), again.is_none(), "{heard:?} {again:?}");
+        let got = home.waiting.finish();
+        assert_eq!(got[0].is_some(), again.is_none());
+        taken += u32::from(again.is_none());
+    }
+    assert!((10..190).contains(&taken), "only one of the two was tried: taken in {taken} of 200 rounds");
 }

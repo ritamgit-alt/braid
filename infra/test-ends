@@ -17,8 +17,16 @@ went_on() { [ "$(said 'goes on after the service was started again, with 3 of 3 
 
 case_of "the service crashes while the copies work" '^right' 25 5 works crash
 title="it goes on with that fork" try went_on
-case_of "a copy's program is killed" '^error .*CopyLost: copy 2 ' 3 60 works eval 'sleep 1; kill_program $(copy 2)'
-case_of "a copy's machine is stopped" '^error .*CopyLost: copy 3 ' 5 60 works eval 'sleep 1; stop $(copy 3)'
+case_of "a copy's program is killed" '^right .* s, 2 made again$' 12 6 works eval 'sleep 1; kill_program $(copy 2)'
+case_of "a copy's machine is stopped" '^right .* s, 3 made again$' 12 6 works eval 'sleep 1; stop $(copy 3)'
+case_of "two copies are killed at once" '^right .* s(, [13] made again){2}$' 14 6 works \
+    eval 'sleep 1; one=$(copy 1) three=$(copy 3); kill_program $one & kill_program $three; wait $!'
+case_of "the one in its place is killed too" '^right .* s, 2 made again, 2 made again$' 14 8 works \
+    eval 'sleep 1; kill_program $(copy 2); within 9 runs 2 1; sleep 1; kill_program $(copy 2 1)'
+case_of "the service crashes, and a copy is killed before it is back" '^right .* s, 1 made again$' 40 6 works \
+    eval 'sleep 1; one=$(copy 1); crash; kill_program $one'
+again=0 case_of "a copy is killed that may not be made again" '^error .*CopyLost: copy 2 ' 3 60 works \
+    eval 'sleep 1; kill_program $(copy 2)'
 for ms in 050 250 450 650; do
     leaves=60 case_of "the service crashes $ms ms after the program asked for a fork" '^(right|error)' 50 1 asks eval "sleep 0.$ms; crash"
 done
@@ -37,4 +45,8 @@ stopped() { echo "== the program's machine is stopped"; begin_long; stop "$machi
 title="the program's machine is stopped" try stopped
 vx machine start "$machine" --wait > /dev/null
 case_of "a fork after all that" '^right' 15 1 asks true
+
+vx machine update "$machine" --label braid-most=2 > /dev/null
+case_of "a fork of more machines than the program may have" '^error .* this program may have 2: a fork of 3 at most$' 5 1 asks true
+copies=3 case_of "one of as many as it may have" '^right' 15 1 asks true
 verdict

@@ -23,7 +23,7 @@ import numpy
 from . import _native
 from .errors import Conflict, CopyFailed, CopyLost, Error
 from .machines import NoAnswer
-from .shares import Asks, Shares
+from .shares import Alone, Asks, Shares
 
 __all__ = ["Conflict", "CopyFailed", "CopyLost", "Error", "array", "fork", "memory", "zeros"]
 
@@ -169,15 +169,26 @@ class Me:
 class fork:
     """Goes on in `copies` copies of the program, this one among them, until the block ends.
 
-    After its own part the program waits for the others, at most `timeout` seconds if that is set. When a copy
-    fails or is lost it stops there, or already in the middle of its part if that is a loop over `each`.
+    After its own part the program waits for the others, at most `timeout` seconds if that is set.
+
+    A copy that is lost, say with its server, is made once more from where the block began, up to `again` times.
+    It does its part from the start, and nothing the lost one did counts, so the result is the same. But what a
+    copy does outside of its memory, like sending a mail, can then happen twice. With `again=0` a lost copy ends
+    the fork.
+
+    When a copy fails or is lost for good the program stops waiting, or stops already in the middle of its part if
+    that is a loop over `each`.
     """
 
-    def __init__(self, copies, *, timeout=None):
+    def __init__(self, copies, *, timeout=None, again=2):
         if not 1 <= copies <= MOST_COPIES:
             raise ValueError(f"a fork can have 1 to {MOST_COPIES} copies, not {copies}")
-        self._copies, self._timeout = copies, timeout
+        if again < 0:
+            raise ValueError("a lost copy can be made again 0 times or more often")
+        self._copies, self._timeout, self._again = copies, timeout, again
         self.changed = None
+        #: The numbers of the copies that were lost and made again, in that order.
+        self.made_again = []
         self._waiting = self._wrong = None
         self._seen, self._looked = frozenset(), 0.0
 
@@ -197,18 +208,18 @@ class fork:
         sys.stdout.flush()
         sys.stderr.flush()
         try:
-            number = self._home.fork(self._copies)
+            number = self._home.fork(self._copies, self._again)
         except BaseException:
             _native.gate_close(gate)
             shares.close()
             self._home.stop(False)
             raise
         self._number = number
-        self._to = (self._home.host.encode(), port, token)
+        self._to = (self._home.host.encode(), port, token, number, self._home.life)
         if number:
             _native.gate_close(gate)
             shares.close()
-            shares = Asks(self._home.host, shares.port, bytes(token), _REACH, number)
+            shares = Asks(self._home.host, shares.port, bytes(token), _REACH, number, self._home.life)
         else:
             try:
                 self._waiting = _native.receive(gate, _memory.arena, self._copies)
@@ -246,13 +257,18 @@ class fork:
         try:
             if kind is None:
                 try:
-                    _native.send(_memory.arena, *self._to, self._number, _REACH)
+                    _native.send(_memory.arena, *self._to, _REACH)
                     code = 0
                 except OSError as error:
-                    kind, value, trace = type(error), error, error.__traceback__
-            if kind is not None:
+                    value = Alone(error)
+            if isinstance(value, Alone):
+                # Nobody is told. The program sees that this copy is gone, and may have it made again.
+                print(f"copy {self._number} has lost the program it came from: {value}", file=sys.stderr)
+            elif kind is not None:
                 message = "".join(traceback.format_exception(kind, value, trace)).encode()
-                _native.send_failure(*self._to, self._number, message, len(message), _REACH)
+                _native.send_failure(*self._to, message, len(message), _REACH)
+        except OSError as error:
+            print(f"copy {self._number} failed, and can't tell the program it came from: {error}", file=sys.stderr)
         except BaseException:
             traceback.print_exc()
         finally:
@@ -274,9 +290,21 @@ class fork:
         gone = self._shares.gone()
         left = missing[: _native.wait(self._waiting, milliseconds, missing, self._copies)]
         for number in left:
-            if number in gone or (nobody is None and ended(number)):
-                raise CopyLost(number, "ended before its work was done")
+            if (number, self.made_again.count(number)) in gone or (nobody is None and ended(number)):
+                self._make_again(number)
         return left, nobody
+
+    def _make_again(self, number):
+        lost = self.made_again.count(number)
+        if lost >= self._again:
+            times = f", {lost + 1} times in a row" if lost else ""
+            raise CopyLost(number, f"ended before its work was done{times}")
+        # In this order. The lost one may still be alive somewhere, and must not count from here on.
+        life = _native.again(self._waiting, number)
+        if life:
+            self.made_again.append(number)
+            self._shares.again(number, life)
+            self._home.again(number, life)
 
     def _look(self):
         """What the program does between two pieces of its work: it raises what is wrong with a copy."""

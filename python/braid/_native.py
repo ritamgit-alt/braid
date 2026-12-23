@@ -45,9 +45,11 @@ gate_close = _function("braid_gate_close", None, c_void_p)
 receive = _checked("braid_receive", c_void_p, c_void_p, c_void_p, c_uint32)
 wait = _checked("braid_wait", c_int32, c_void_p, c_uint32, POINTER(c_uint32), c_uint32)
 failed = _checked("braid_failed", c_int32, c_void_p)
+again = _checked("braid_again", c_int32, c_void_p, c_uint32)
 give_up = _function("braid_give_up", None, c_void_p)
 join = _checked("braid_join", c_int32, c_void_p, c_void_p, POINTER(Joined), POINTER(c_uint32))
-send = _checked("braid_send", c_int32, c_void_p, c_char_p, c_uint16, POINTER(c_uint8), c_uint32, c_uint32)
+send = _checked("braid_send", c_int32, c_void_p, c_char_p, c_uint16, POINTER(c_uint8), c_uint32, c_uint32, c_uint32)
 send_failure = _checked(
-    "braid_send_failure", c_int32, c_char_p, c_uint16, POINTER(c_uint8), c_uint32, c_char_p, c_uint64, c_uint32
+    "braid_send_failure", c_int32, c_char_p, c_uint16, POINTER(c_uint8), c_uint32, c_uint32, c_char_p, c_uint64,
+    c_uint32,
 )

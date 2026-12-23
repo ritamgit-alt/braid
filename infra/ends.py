@@ -1,9 +1,10 @@
 """Runs in a machine: forks it and works for a while, and says what came of it.
 
-    BRAID_COPIES=machines python3 ends.py COPIES SECONDS
+    BRAID_COPIES=machines python3 ends.py COPIES SECONDS [AGAIN]
 
-Meanwhile infra/test-ends breaks something. The last line is `right` or `error`, and the seconds since the
-program asked for the fork. After an error Braid's array has to be as it was.
+Meanwhile infra/test-ends breaks something. A lost copy is made again up to AGAIN times, or as often as Braid does
+by itself. The last line is `right` or `error`, the seconds since the program asked for the fork, and which copies
+were made again. After an error Braid's array has to be as it was.
 """
 
 import os
@@ -13,26 +14,30 @@ import time
 import braid
 
 copies, seconds = int(sys.argv[1]), float(sys.argv[2])
+fork = braid.fork(copies, again=int(sys.argv[3])) if len(sys.argv) > 3 else braid.fork(copies)
 rows = 40 * copies
 made = braid.zeros(rows, "i8", name="made")
 made[:] = -1
+# How often each row was done. Work that counts twice would show here.
+done = braid.zeros(rows, "i4", sum=True, name="done")
 # It is the same number in every copy.
 with open("/tmp/pid", "w") as file:
     file.write(str(os.getpid()))
 start = time.monotonic()
 print("asks", flush=True)
 try:
-    with braid.fork(copies) as me:
+    with fork as me:
         if me.number == 0:
             print("works", flush=True)
         for row in me.each(rows):
             time.sleep(seconds * copies / rows)
             made[row] = row * row
+            done[row] += 1
 except braid.Error as error:
-    took = time.monotonic() - start
-    assert made.tolist() == [-1] * rows, "a fork that failed left something in the array"
-    print(f"error after {took:.1f} s: {type(error).__name__}: {str(error).splitlines()[0]}")
+    what = f"error after {time.monotonic() - start:.1f} s: {type(error).__name__}: {str(error).splitlines()[0]}"
+    assert made.tolist() == [-1] * rows and not done.any(), "a fork that failed left something in the arrays"
 else:
-    took = time.monotonic() - start
+    what = f"right after {time.monotonic() - start:.1f} s"
     assert made.tolist() == [row * row for row in range(rows)], made
-    print(f"right after {took:.1f} s")
+    assert done.tolist() == [1] * rows, done
+print(what + "".join(f", {number} made again" for number in fork.made_again))

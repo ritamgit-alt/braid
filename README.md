@@ -86,6 +86,29 @@ All of this was made during the hackathon.
   is not enough: a cloud can hide features on one server and show them on the next. For now Braid takes a
   minute to notice a copy that can't start.
 
+- **A program learns that a copy is lost between two turns of `me.each`, or else once its own part is done.**
+  A program that shares out its work with `me.share` or `me.stride` works to the end of its part first.
+
+## When things break
+
+`infra/test-ends` breaks things on purpose on a real virtax server, while a program is forked into 4 copies.
+The program gets the right answer, or an error and its arrays as they were before the fork. After every case
+nothing may be left of the fork, and the next one has to work. It ran twice on 23 December 2026, on two
+servers, and both times all of it went like this:
+
+| What breaks | What comes of it |
+|---|---|
+| Braid's service crashes while the copies work | the right answer: the service goes on with the fork when it is back |
+| A copy's program is killed | `CopyLost` after 0.4 and 1.0 s |
+| A copy's machine is stopped | `CopyLost` after 0.9 and 1.0 s |
+| The service crashes 50 or 250 ms after the program asked for a fork | `CopyLost` once the service is back |
+| The service crashes 450 or 650 ms after that | the right answer |
+| The program is killed, and started again at once | its old copies go, and the new fork works |
+| The program's machine is stopped | its copies go too |
+
+virtax starts a service again that crashed, and waits longer each time it crashes soon after. A program that
+needs the service just then waits with it. At the fifth crash within about a minute that was 31 s.
+
 ## Tests
 
 ```bash

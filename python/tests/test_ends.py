@@ -33,7 +33,7 @@ class Ends(Case):
         for turn in range(80):
             big[:] = 0
             try:
-                with braid.fork(3) as me:
+                with braid.fork(3, again=0) as me:
                     big[me.share(1024)] = me.number + 1
                     if me.number == 2:
                         # From before it sends until after it is done.
@@ -111,7 +111,7 @@ class Ends(Case):
             for how in (signal.SIGKILL, signal.SIGTERM):
                 start = time.monotonic()
                 with self.assertRaises(braid.CopyLost) as caught:
-                    with braid.fork(4) as me:
+                    with braid.fork(4, again=0) as me:
                         small[me.number] = 9
                         if me.number == 2:
                             os.kill(os.getpid(), how)
@@ -136,7 +136,7 @@ class Ends(Case):
 
         def work(what):
             start = time.monotonic()
-            with braid.fork(3) as me:
+            with braid.fork(3, again=0) as me:
                 for row in me.each(1000):
                     time.sleep(0.01)
                     big[row] = 9

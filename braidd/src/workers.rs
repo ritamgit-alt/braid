@@ -33,6 +33,16 @@ impl Workers {
         Some(Place { on: best.0.clone(), stays: best.2 == 1 && Some(&best.0) != self.home.as_ref() })
     }
 
+    /// Copies go there only if no other worker takes them.
+    pub fn avoid(&mut self, worker: &NodeName) {
+        self.left.iter_mut().filter(|it| it.0 == *worker).for_each(|it| it.2 += 1_000_000);
+    }
+
+    /// Whether there is another worker to turn to when the one that was chosen can't take a copy.
+    pub fn has_others(&self) -> bool {
+        self.left.len() > 1
+    }
+
     /// No more copies go there.
     pub fn give_up(&mut self, worker: &NodeName) {
         self.left.retain(|it| it.0 != *worker);
@@ -58,6 +68,18 @@ mod tests {
         assert_eq!(next(&mut workers(&[("a", 2), ("b", 2), ("c", 2)], "a"), 2), ["b*", "c*"]);
         assert_eq!(next(&mut workers(&[("a", 2), ("b", 2), ("c", 2)], "a"), 5), ["b*", "c*", "a", "b", "c"]);
         assert_eq!(next(&mut workers(&[("a", 2), ("b", 6)], "a"), 6), ["b*", "b", "b", "b", "b", "a"]);
+    }
+
+    #[test]
+    fn a_worker_to_avoid_is_the_last_resort() {
+        let mut all = workers(&[("a", 2), ("b", 8), ("c", 2)], "a");
+        all.avoid(&NodeName::from("b"));
+        assert_eq!(next(&mut all, 4), ["c*", "a", "c", "a"]);
+        all.give_up(&NodeName::from("a"));
+        assert!(all.has_others());
+        all.give_up(&NodeName::from("c"));
+        assert!(!all.has_others());
+        assert_eq!(next(&mut all, 1), ["b"]);
     }
 
     #[test]

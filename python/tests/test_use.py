@@ -97,7 +97,7 @@ class Use(Case):
                 if gets:
                     self.assertEqual(asks.take(0, 9, 1), gets)
                 else:
-                    with self.assertRaisesRegex(braid.Error, "lost the program"):
+                    with self.assertRaisesRegex(braid.Error, "the link ended"):
                         asks.take(0, 9, 1)
             with socket.create_connection(("127.0.0.1", shares.port)) as rude:
                 rude.sendall(b"hello")

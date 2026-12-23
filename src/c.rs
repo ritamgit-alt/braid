@@ -154,6 +154,16 @@ pub unsafe extern "C" fn braid_failed(waiting: *const Waiting) -> i32 {
     guard(-1, || Ok((*waiting).failed().into()))
 }
 
+/// From now on only the next life of copy `copy` can report. Returns which that is, from 1, or 0 if the copy has
+/// reported after all.
+///
+/// # Safety
+/// `waiting` is from `braid_receive`.
+#[no_mangle]
+pub unsafe extern "C" fn braid_again(waiting: *const Waiting, copy: u32) -> i32 {
+    guard(-1, || Ok((*waiting).again(copy).unwrap_or(0) as i32))
+}
+
 /// # Safety
 /// `waiting` is from `braid_receive`, and is not used again.
 #[no_mangle]
@@ -220,16 +230,18 @@ pub unsafe extern "C" fn braid_join(arena: *mut Arena, waiting: *mut Waiting, jo
     })
 }
 
-/// Sends what copy `copy` changed to the gate, and returns once it is there.
+/// Sends what copy `copy` changed in this life to the gate, and returns once it is there.
 ///
 /// # Safety
 /// `arena` is from `braid_arena`, `host` is a C string, and `token` has 16 bytes.
 #[no_mangle]
-pub unsafe extern "C" fn braid_send(arena: *const Arena, host: *const c_char, port: u16, token: *const [u8; 16], copy: u32, seconds: u32) -> i32 {
+pub unsafe extern "C" fn braid_send(
+    arena: *const Arena, host: *const c_char, port: u16, token: *const [u8; 16], copy: u32, life: u32, seconds: u32,
+) -> i32 {
     guard(-1, || {
         let report = Report::Done((*arena).patch(copy)?);
         let long = Duration::from_secs(seconds.into());
-        Ok(join::send((text(host)?, port), *token, copy, &report, long).map(|()| 0)?)
+        Ok(join::send((text(host)?, port), *token, copy, life, &report, long).map(|()| 0)?)
     })
 }
 
@@ -238,10 +250,14 @@ pub unsafe extern "C" fn braid_send(arena: *const Arena, host: *const c_char, po
 /// # Safety
 /// `host` is a C string, `token` has 16 bytes and `message` has `len`.
 #[no_mangle]
-pub unsafe extern "C" fn braid_send_failure(host: *const c_char, port: u16, token: *const [u8; 16], copy: u32, message: *const u8, len: u64, seconds: u32) -> i32 {
+pub unsafe extern "C" fn braid_send_failure(
+    host: *const c_char, port: u16, token: *const [u8; 16], copy: u32, life: u32, message: *const u8, len: u64,
+    seconds: u32,
+) -> i32 {
     guard(-1, || {
         let message = String::from_utf8_lossy(slice::from_raw_parts(message, len as usize));
         let long = Duration::from_secs(seconds.into());
-        Ok(join::send((text(host)?, port), *token, copy, &Report::Failed(message.into_owned()), long).map(|()| 0)?)
+        let report = Report::Failed(message.into_owned());
+        Ok(join::send((text(host)?, port), *token, copy, life, &report, long).map(|()| 0)?)
     })
 }

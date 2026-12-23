@@ -50,8 +50,12 @@ cut_off() {
     ' > /dev/null 2>&1 &"
 }
 program_on worker-0
+# So that worker-1 has the program's memory, and its copies are there at once.
+in_it python3 /braid/infra/many-forks.py 2 $copies
 leaves=180
-title="worker-1 is cut off for 100 s" try break_it "worker-1 is cut off for 100 s" '^error .*CopyLost' 30 120 works eval 'sleep 1; cut_off "${all[1]}" 100'
+# It has to be right before the worker is back.
+title="worker-1 is cut off for 150 s" try break_it "worker-1 is cut off for 150 s" '^right .* made again' 110 40 works \
+    eval 'sleep 4; cut_off "${all[1]}" 150'
 vx node list
 case_of "a fork while it is away" '^right' 90 2 asks true
 vx node list
