@@ -4,10 +4,11 @@ name: cluster
 on:
   push:
     paths: [infra/test-speed, infra/timeline]
-  # With workers of which one has another processor: see mixed.yml.
+  # With workers of which one has another processor, or for OpenMP programs: see mixed.yml and omp-cluster.yml.
   workflow_call:
     inputs:
-      mixed: { type: boolean, required: true }
+      mixed: { type: boolean, default: false }
+      omp: { type: boolean, default: false }
 permissions:
   contents: read
   actions: read
@@ -34,6 +35,11 @@ jobs:
           (cd braidd && cargo build --release --target x86_64-unknown-linux-gnu)
           wait $!
           mkdir linux && cp python/braid/libbraid.so braidd/target/x86_64-unknown-linux-gnu/release/braidd linux/
+      - if: inputs.omp
+        run: |
+          docker run --rm -u "$(id -u)" -e HOME=/tmp -v "$PWD:/braid" -w /braid rust:1.71-bookworm sh -c '
+            (cd omp && cargo build --release --offline) && omp/get-programs built/programs'
+          tar -czf linux/omp.tar.gz omp/target/release/libbraid_omp.so -C built programs/smallpt programs/XSBench programs/RSBench
       - uses: actions/upload-artifact@v4
         with:
           name: linux
@@ -89,19 +95,26 @@ jobs:
           . ~/virtax/env
           echo "::add-mask::$VIRTAX_API_KEY"
           vx node list
-          ${{ inputs.mixed && 'infra/test-mixed' || 'FORKS=30 infra/test-fork' }}
-      - if: steps.met.outputs.role == 'control' && !inputs.mixed
+          if ${{ inputs.mixed }}; then
+              infra/test-mixed
+          elif ${{ inputs.omp }}; then
+              mkdir built && tar -xzf linux/omp.tar.gz -C built programs && tar -xzf linux/omp.tar.gz omp
+              infra/test-omp-speed
+          else
+              FORKS=30 infra/test-fork
+          fi
+      - if: steps.met.outputs.role == 'control' && !inputs.mixed && !inputs.omp
         env:
           WORKERS: ${{ steps.met.outputs.workers }}
         run: |
           . ~/virtax/env
           infra/timeline journals
-      - if: always() && steps.met.outputs.role == 'control' && !inputs.mixed
+      - if: always() && steps.met.outputs.role == 'control' && !inputs.mixed && !inputs.omp
         uses: actions/upload-artifact@v4
         with:
           name: journals
           path: journals
-      - if: steps.met.outputs.role == 'control' && !inputs.mixed
+      - if: steps.met.outputs.role == 'control' && !inputs.mixed && !inputs.omp
         run: |
           . ~/virtax/env
           ROUNDS=2 infra/test-speed

@@ -27,11 +27,13 @@ def run(before, name, work):
                           env=os.environ | {"BRAID_LOG": "1"})
     took = time.monotonic() - start
     said = [line for line in re.split("[\r\n]", done.stderr.decode()) if line.startswith("braid: ")]
-    if done.returncode:
-        sys.exit(f"{name} ended with {done.returncode}: {said}")
     if picture.exists():
-        return took, hash(picture.read_bytes()), said
-    return took, re.search(rb"Verification checksum: \d+", done.stdout)[0], said
+        return took, (done.returncode, hash(picture.read_bytes())), said
+    found = re.search(rb"Verification checksum: \d+", done.stdout)
+    if not found:
+        sys.exit(f"{name} ended with {done.returncode}: {said}")
+    # Two of them end with 1 if they don't know the right checksum for this amount of work.
+    return took, (done.returncode, found[0]), said
 
 
 print("program   threads s  split s  times as fast  every run")

@@ -153,7 +153,8 @@ mod tests {
     /// Reads large programs like binutils does, if that is here.
     #[test]
     fn same_as_objdump() {
-        for file in ["/proc/self/exe", "/lib/x86_64-linux-gnu/libc.so.6", "/lib/x86_64-linux-gnu/libgomp.so.1"] {
+        let own = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        for file in [&own, "/lib/x86_64-linux-gnu/libc.so.6", "/lib/x86_64-linux-gnu/libgomp.so.1"] {
             let dump = |what: &[&str]| {
                 let it = Command::new("objdump").args(what).arg(file).output().ok()?;
                 Some(String::from_utf8_lossy(&it.stdout).into_owned())

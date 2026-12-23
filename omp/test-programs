@@ -9,25 +9,34 @@ export BRAID_LOG=1
 seconds() { awk "BEGIN {printf \"%.1f\", ($(date +%s%N) - $1) / 1e9}"; }
 # Runs a program both ways. What `result` finds in its output and files has to be the same.
 both() {
-    local name=$1 start alone split one many
+    local name=$1 start alone split one many code
     shift
     rm -f image.ppm
     start=$(date +%s%N)
-    "./$name" "$@" > plain 2> plain.err
-    alone=$(seconds "$start") one=$(result)
+    code=0
+    "./$name" "$@" > plain 2> plain.err || code=$?
+    alone=$(seconds "$start") one="$(result plain), ended with $code"
     rm -f image.ppm
     start=$(date +%s%N)
-    timeout 100 "$here/braid" "$copies" "./$name" "$@" > split 2> said || { echo "it ended with $?"; tail -5 said; failed=1; return; }
-    split=$(seconds "$start") many=$(result split)
+    code=0
+    timeout 100 "$here/braid" "$copies" "./$name" "$@" > split 2> said || code=$?
+    split=$(seconds "$start") many="$(result split), ended with $code"
     tr '\r' '\n' < said | grep '^braid: ' | cut -c1-200 || true
-    echo "$name: $alone s with $(nproc) processors and threads, $split s in $copies copies; $one, $many"
+    echo "$name: $alone s with a thread on each of $(nproc) processors, $split s in $copies copies"
+    echo "    $one / $many"
     if [ "$one" != "$many" ] || ! grep -aq ' came home' said; then echo "WRONG $name"; failed=1; fi
 }
 result() {
-    if [ -e image.ppm ]; then sha256sum < image.ppm | cut -c1-16; else grep -ao 'Verification checksum: [0-9]*' "${1:-plain}"; fi
+    if [ -e image.ppm ]; then
+        sha256sum < image.ppm | cut -c1-16
+    else
+        grep -ao 'Verification checksum: [0-9]*' "$1" || echo "nothing"
+    fi
 }
 
 both smallpt "${SAMPLES:-16}"
+# These two know the right checksum only for their own amount of work, and else end with 1.
+rm image.ppm
 both RSBench -s small -m event -l "${LOOKUPS:-3000000}"
 both XSBench -s small -m event -l "${LOOKUPS_XS:-10000000}"
 exit $failed

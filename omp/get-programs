@@ -19,7 +19,7 @@ get() {
     mkdir -p "$1-source"
     curl -sSfL --retry 3 --max-time 30 "https://codeload.github.com/ANL-CESAR/$1/tar.gz/$2" |
         tar -xz --strip-components=1 -C "$1-source"
-    make -s -C "$1-source/openmp-threading" "CC=${3:-gcc}" > /dev/null
+    make -s -C "$1-source/openmp-threading" "CC=${3:-gcc}" > /dev/null 2>&1
     cp "$1-source/openmp-threading/${4:-$1}" "$1"
 }
 get XSBench ba08e5221af6106252b866e50ea123c69d31a4e2

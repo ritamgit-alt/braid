@@ -1,0 +1,13 @@
+# Known OpenMP programs, as they are, on one worker and split over three.
+name: omp-cluster
+on:
+  push:
+    paths: [infra/test-omp-speed, omp/time, .github/workflows/omp-cluster.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  cluster:
+    uses: ./.github/workflows/cluster.yml
+    with:
+      omp: true
