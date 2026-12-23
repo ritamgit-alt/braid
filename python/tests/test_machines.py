@@ -11,10 +11,12 @@ import threading
 import time
 import unittest
 import warnings
+from unittest import mock
 
 from common import Case
 
 import braid
+from braid import machines
 from braid.machines import Machines
 
 
@@ -110,12 +112,13 @@ class Freezes(Case):
                 def _talk(self, line, seconds):
                     socket.create_connection(taken.getsockname(), timeout=seconds)
 
-            with self.assertRaisesRegex(braid.Error, "does not answer"):
-                start = time.monotonic()
-                try:
-                    Nobody()._fork(2)
-                finally:
-                    self.assertLess(time.monotonic() - start, 15)
+            home, start = Nobody(), time.monotonic()
+            with mock.patch.object(machines, "AT_FIRST", 1):
+                with self.assertRaisesRegex(braid.Error, "does not answer"):
+                    home.fork(2)
+                with self.assertWarnsRegex(RuntimeWarning, "does not answer"):
+                    home.stop(False)
+            self.assertLess(time.monotonic() - start, 8)
 
     def test_what_the_service_refuses_is_said(self):
         class Refuses(Machines):
@@ -132,6 +135,36 @@ class Freezes(Case):
 
         with self.assertRaisesRegex(braid.Error, "no room for this fork"):
             Full()._fork(2)
+
+    def test_a_service_that_is_away_for_a_while_is_waited_for(self):
+        class Restarts(Machines):
+            away, said = False, []
+
+            def _talk(self, line, seconds):
+                if self.away:
+                    raise ConnectionRefusedError("connection refused")
+                self.said.append(line.split()[0])
+                return {"fork": "ok\n", "who": "you 0 10.0.0.1\n", "ended": "ended 2\n"}.get(line.split()[0], "ok\n")
+
+        home = Restarts()
+        self.assertEqual(home.fork(3), 0)
+        self.assertEqual([home.ended()(number) for number in (1, 2)], [False, True])
+        home.away = True
+        with mock.patch.object(machines, "PATIENCE", 0.6):
+            # The copies work on, so what was known last is good enough for some time.
+            for _ in range(3):
+                home._looked = 0
+                self.assertEqual([home.ended()(number) for number in (1, 2)], [False, True])
+            time.sleep(0.7)
+            home._looked = 0
+            with self.assertRaisesRegex(braid.Error, "does not answer"):
+                home.ended()
+        home.here()
+        threading.Timer(0.5, setattr, (home, "away", False)).start()
+        start = time.monotonic()
+        home.stop(True)
+        self.assertGreater(time.monotonic() - start, 0.4)
+        self.assertEqual(home.said, ["fork", "who", "ended", "end"])
 
 
 if __name__ == "__main__":

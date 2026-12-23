@@ -5,11 +5,14 @@ import signal
 import threading
 import time
 import unittest
+from unittest import mock
 
 import numpy as np
 from common import Case
 
 import braid
+from braid import shares
+from braid.processes import Processes
 
 big = braid.zeros((1024, 1024), "i8", name="big")
 small = braid.array([1, 2, 3, 4], "i4", name="small")
@@ -96,6 +99,46 @@ class Ends(Case):
         self.assertEqual(caught.exception.copy, 1)
         self.assertLess(time.monotonic() - start, 5)
         self.kept()
+
+    def test_a_copy_is_missed_at_once_also_when_its_machine_lives_on(self):
+        class Lives(Processes):
+            def ended(self):
+                super().ended()
+                return lambda number: False
+
+        with mock.patch.object(braid, "_home", Lives):
+            for how in (signal.SIGKILL, signal.SIGTERM):
+                start = time.monotonic()
+                with self.assertRaises(braid.CopyLost) as caught:
+                    with braid.fork(4) as me:
+                        small[me.number] = 9
+                        if me.number == 2:
+                            os.kill(os.getpid(), how)
+                        if me.number:
+                            time.sleep(60)
+                self.assertEqual(caught.exception.copy, 2)
+                self.assertLess(time.monotonic() - start, 3)
+                self.kept()
+            # And one that is done is not missed, however late the program looks.
+            for turn in range(30):
+                with braid.fork(4) as me:
+                    small[me.number] = turn
+                    if me.number == 0:
+                        time.sleep(0.002 * turn)
+                self.assertEqual(small.tolist(), [turn] * 4)
+
+    def test_the_program_gives_a_sign_of_life_while_it_works(self):
+        class Counts(Processes):
+            heard = 0
+
+            def here(self):
+                Counts.heard += 1
+
+        with mock.patch.object(braid, "_home", Counts), mock.patch.object(shares, "_WORD", 0.05):
+            with braid.fork(2) as me:
+                small[me.number] = 9
+                time.sleep(0.5)
+        self.assertIn(Counts.heard, range(5, 12))
 
     def test_a_failure_is_not_waited_out(self):
         start = time.monotonic()

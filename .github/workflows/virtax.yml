@@ -73,5 +73,10 @@ jobs:
           . ~/virtax/env
           echo "::add-mask::$VIRTAX_API_KEY"
           FULL=${{ matrix.full }} infra/test-fork
+      - if: ${{ !matrix.full }}
+        name: Break things
+        run: |
+          . ~/virtax/env
+          infra/test-ends
       - if: failure()
         run: sudo journalctl -u 'virtax-*' -n 150 --no-pager

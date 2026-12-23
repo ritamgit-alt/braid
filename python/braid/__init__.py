@@ -182,7 +182,7 @@ class fork:
         gate = _native.gate(self._home.listen.encode())
         token = (ctypes.c_uint8 * 16)()
         port = _native.gate_port(gate, token)
-        shares = Shares(self._home.listen, bytes(token), self._copies)
+        shares = Shares(self._home.listen, bytes(token), self._copies, self._home.here)
         # What is still to be written would be written by every copy.
         sys.stdout.flush()
         sys.stderr.flush()
@@ -198,7 +198,7 @@ class fork:
         if number:
             _native.gate_close(gate)
             shares.close()
-            shares = Asks(self._home.host, shares.port, bytes(token), _REACH)
+            shares = Asks(self._home.host, shares.port, bytes(token), _REACH, number)
         else:
             try:
                 self._waiting = _native.receive(gate, _memory.arena, self._copies)
@@ -259,12 +259,12 @@ class fork:
         try:
             while True:
                 # In this order: a copy that has ended and is missing after that will never report.
-                ended = self._home.ended()
+                ended, gone = self._home.ended(), self._shares.gone()
                 left = _native.wait(waiting, 50, missing, self._copies)
                 if not left:
                     break
                 for number in missing[:left]:
-                    if ended(number):
+                    if ended(number) or number in gone:
                         raise CopyLost(number, "ended before its work was done")
                 if self._timeout is not None and time.monotonic() - start >= self._timeout:
                     raise CopyLost(missing[0], f"was not done {self._timeout} seconds after this program")

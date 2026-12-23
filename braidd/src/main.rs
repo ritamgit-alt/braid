@@ -13,7 +13,10 @@
 //! | `end ID`   | `ok`: the program is done with the fork, and all of it goes |
 //! | `end ID well` | the same, and all copies are done, so some may stay for the next fork |
 //!
-//! or `no` and why. The program picks the ID, 32 hex digits. The machine can be frozen at any moment
+//! or `no` and why. A machine has one fork at a time. The library sees to it that only one program asks, so a
+//! new fork also says that the one before is over, whose program may have been killed.
+//!
+//! The program picks the ID, 32 hex digits. The machine can be frozen at any moment
 //! after it asked, so a copy may wake without ever having heard an answer, and has to know what to
 //! ask for.
 //!
@@ -376,8 +379,10 @@ impl Service {
             // It asked twice, and the first is quicker by now.
             return if fork.parent == parent { Ok("ok".into()) } else { Err("this ID is taken".into()) };
         }
-        if forks.values().any(|fork| fork.parent == parent && fork.state != State::Ended) {
-            return Err("this machine is being forked already".into());
+        for (old, _) in forks.iter().filter(|(_, fork)| fork.parent == parent && fork.state != State::Ended) {
+            eprintln!("fork {old}: its program is gone, as there is a new fork");
+            let (service, old) = (self.clone(), old.clone());
+            tokio::spawn(async move { service.end(&old, false).await });
         }
         // This program runs one task at a time, so neither of these begins before the fork is in the list.
         let guard = Some(self.guard(id, &parent));

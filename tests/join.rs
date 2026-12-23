@@ -145,3 +145,13 @@ fn a_copy_gives_up_when_nobody_is_there() {
     assert!(send(at, token, 1, &Report::Failed(String::new()), Duration::from_millis(300)).is_err());
     assert!(start.elapsed() < Duration::from_secs(5));
 }
+
+#[test]
+fn a_copy_gives_up_soon_when_nobody_listens_any_more() {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let start = std::time::Instant::now();
+    let sent = send(closed, [7; 16], 1, &Report::Failed(String::new()), Duration::from_secs(60));
+    assert_eq!(sent.unwrap_err().kind(), std::io::ErrorKind::ConnectionRefused);
+    let took = start.elapsed();
+    assert!(took >= Duration::from_secs(1) && took < Duration::from_secs(10), "it took {took:?}");
+}

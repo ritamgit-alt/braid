@@ -8,11 +8,16 @@ Whatever the program had heard by then, they have heard too. So nothing it hears
 may tell it which one it is. It asks "who am I?" over and over, each time on a new connection, and
 `braidd` only says once the freeze is over. A copy that wakes in the middle of a question gets no
 answer, because its address is a new one. It gives up soon, and asks again.
+
+`braidd` can end at any time. virtax starts it again after some seconds, and it goes on with the forks
+there are. So nothing here takes one missing answer for the end.
 """
 
 import os
 import socket
+import sys
 import time
+import warnings
 
 from .errors import Error
 
@@ -20,6 +25,8 @@ SERVICE = os.environ.get("BRAID_SERVICE", "169.254.70.77")
 PORT = 7077
 #: How long the machine and its copies may take to go on, in seconds.
 PATIENCE = 60
+#: How long the service may be away when a fork is asked for. Later it is missed for PATIENCE seconds.
+AT_FIRST = 10
 
 
 class NoAnswer(Error):
@@ -43,9 +50,9 @@ class Machines:
 
     def __init__(self):
         self._id = os.urandom(16).hex()
-        self._ended, self._looked = frozenset(), 0.0
+        self._ended, self._looked, self._away = frozenset(), 0.0, None
         self.host = "127.0.0.1"
-        self._forked = False
+        self._forked, self._patience, self._only = False, PATIENCE, None
 
     def _talk(self, line, seconds):
         with socket.create_connection((SERVICE, PORT), timeout=seconds) as it:
@@ -62,20 +69,23 @@ class Machines:
             raise Error(f"Braid's service says: {rest}")
         return word, rest
 
-    def _insist(self, what, more="", tries=8):
-        seconds = 0.1
-        for turn in range(tries):
+    def _insist(self, what, more="", patience=PATIENCE):
+        seconds, pause = 0.1, 0.01
+        until = time.monotonic() + patience
+        while True:
             try:
                 return self._ask(what, more, seconds)
             except OSError as error:
-                last, seconds = error, min(2 * seconds, 2)
-                time.sleep(0.01)
-        raise NoAnswer(last)
+                if time.monotonic() > until:
+                    raise NoAnswer(error) from None
+            time.sleep(pause)
+            seconds, pause = min(2 * seconds, 2), min(2 * pause, 0.2)
 
     def fork(self, copies):
         """Returns 0 in the program itself, and in each copy its number, from 1."""
         if copies == 1:
             return 0
+        self._be_the_only_one()
         self._forked = True
         before = _address()
         try:
@@ -86,12 +96,30 @@ class Machines:
                 os._exit(1)
             raise
 
+    def _be_the_only_one(self):
+        """Takes a name that one program in this machine can have, and that is free again however it ends.
+
+        So when a program asks for a fork, the service knows that an earlier one of this machine is over, also if
+        the program that asked for it was killed and could not say so.
+        """
+        if sys.platform != "linux":
+            return
+        self._only = socket.socket(socket.AF_UNIX)
+        try:
+            self._only.bind("\0braid-fork")
+        except OSError:
+            self._only.close()
+            why = "another program in this machine is forked just now, and a machine has one fork at a time"
+            raise Error(why) from None
+
     def _fork(self, copies):
         # From here on the machine can be frozen. In a copy this may be the second time it is said,
         # which is fine: a fork is asked for once, however often it is said.
         try:
-            self._insist("fork", copies)
+            self._insist("fork", copies, AT_FIRST)
         except NoAnswer:
+            # Maybe there is no such service at all. Then it is not waited for again, to end the fork.
+            self._patience = 1
             raise
         except Error as error:
             # A copy that wakes in the middle of this is told that copies can't fork. It is one.
@@ -119,9 +147,24 @@ class Machines:
     def ended(self):
         """The copies that are no more."""
         if self._forked and time.monotonic() - self._looked > 0.25:
-            self._ended = frozenset(map(int, self._insist("ended")[1].split()))
+            try:
+                self._ended = frozenset(map(int, self._ask("ended", seconds=0.5)[1].split()))
+                self._away = None
+            except OSError as error:
+                # The copies work on without the service, and send what they did to this program.
+                self._away = self._away or time.monotonic()
+                if time.monotonic() - self._away > PATIENCE:
+                    raise NoAnswer(error) from None
             self._looked = time.monotonic()
         return self._ended.__contains__
+
+    def here(self):
+        """Says that this program still wants the fork. Without a word for long the service ends it."""
+        try:
+            if self._forked:
+                self._ask("ended", seconds=0.5)
+        except (Error, OSError):
+            pass  # What is wrong is said to who can do something about it: `ended`.
 
     def leave(self, well):
         """The last thing a copy does. `well` is whether the program has what it did."""
@@ -130,5 +173,11 @@ class Machines:
     def stop(self, well, patience=0.0):
         """Ends the copies, which are all done if it went `well`. The service sees to it."""
         if self._forked:
-            self._insist("end", "well" if well else "")
             self._forked = False
+            try:
+                self._insist("end", "well" if well else "", self._patience)
+            except NoAnswer as error:
+                # The program has what it wanted, or another error to tell of.
+                warnings.warn(f"{error}. Until it is back, what is left of a fork stays", RuntimeWarning, stacklevel=3)
+        if self._only is not None:
+            self._only.close()

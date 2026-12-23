@@ -21,6 +21,8 @@ const DONE: u8 = 0;
 const FAILED: u8 = 1;
 /// How long either side waits for the other to send or take anything at all.
 const SILENCE: Duration = Duration::from_secs(30);
+/// A parent that runs but has not listened for this long is gone, or has given up its fork.
+const CLOSED: Duration = Duration::from_secs(2);
 /// The most of a failed copy's message that is kept.
 const MESSAGE: u64 = 64 << 10;
 
@@ -170,7 +172,8 @@ impl Drop for Waiting {
     }
 }
 
-/// Sends a copy's report, and returns once the parent has it. It tries until `long` is over.
+/// Sends a copy's report, and returns once the parent has it. It tries until `long` is over, or until it is
+/// clear that nobody listens there any more.
 pub fn send(to: impl ToSocketAddrs, token: Token, copy: u32, report: &Report, long: Duration) -> io::Result<()> {
     let (kind, body) = match report {
         Report::Done(patch) => (DONE, patch.encode()),
@@ -190,9 +193,18 @@ pub fn send(to: impl ToSocketAddrs, token: Token, copy: u32, report: &Report, lo
     head.extend_from_slice(&(body.len() as u64).to_le_bytes());
     let until = Instant::now() + long;
     let mut pause = Duration::from_millis(5);
+    let mut refused = None;
     loop {
-        match attempt(&to, &head, &body) {
-            Err(_) if Instant::now() + pause < until => {
+        let done = attempt(&to, &head, &body);
+        match &done {
+            Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                refused.get_or_insert_with(Instant::now);
+            }
+            _ => refused = None,
+        }
+        let closed = refused.is_some_and(|since| since.elapsed() >= CLOSED);
+        match done {
+            Err(_) if !closed && Instant::now() + pause < until => {
                 thread::sleep(pause);
                 pause = (pause * 2).min(Duration::from_secs(1));
             }

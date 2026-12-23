@@ -92,7 +92,7 @@ class Use(Case):
         shares.serve()
         try:
             for token, gets in ((b"x" * 16, None), (b"t" * 16, (0, 2))):
-                asks = Asks("127.0.0.1", shares.port, token, 5)
+                asks = Asks("127.0.0.1", shares.port, token, 5, 1)
                 self.addCleanup(asks.close)
                 if gets:
                     self.assertEqual(asks.take(0, 9, 1), gets)

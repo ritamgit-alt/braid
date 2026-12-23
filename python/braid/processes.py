@@ -35,6 +35,9 @@ class Processes:
                 del self._running[number]
         return lambda number: number not in self._running
 
+    def here(self):
+        """Says that this program still wants the fork."""
+
     def leave(self, well):
         """The last thing a copy does."""
 
