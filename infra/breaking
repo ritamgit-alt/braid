@@ -1,0 +1,63 @@
+# What infra/test-ends and infra/test-mixed share. They set `machine`, the program's machine, and `copies`.
+# shellcheck shell=bash
+log=/var/lib/virtax/services/host/braid/log
+
+in_it() { vx machine exec --no-terminal "$machine" --env BRAID_COPIES=machines --env PYTHONPATH=/braid/python -- "$@"; }
+now() { date +%s%3N; }
+# Until COMMAND says yes, at most so many seconds.
+within() {
+    local until=$(($(now) + $1 * 1000)); shift
+    until "$@"; do [ "$(now)" -lt "$until" ] || return 1; sleep 0.05; done
+}
+fail() { echo "FAILED: $*"; exit 1; }
+listens() { in_it python3 -c 'import socket; socket.create_connection(("169.254.70.77", 7077), 1)' 2> /dev/null; }
+there() {
+    vx machine list --json | jq -r '.machines[] | "machine \(.name)"'
+    vx point list --json | jq -r '.points[] | "point \(.name)"'
+    vx disk list --json | jq -r '.disks[] | "disk \(.name)"'
+}
+clean() { [ "$(there | sort)" = $'disk fork-boot\nmachine program' ]; }
+copy() { vx machine list --json | jq -r --arg name "braid-$1-" '.machines[] | select((.name | startswith($name)) and .phase == "running") | .id' | tail -1; }
+said() { infra/on-workers sudo cat $log | grep -c "$1" || true; }
+
+# break_it WHAT COMES WITHIN WORK AT COMMAND...: COMMAND is run once the program that works for WORK seconds
+# has said AT. Its last line has to be like COMES, and come WITHIN so many seconds after that.
+break_it() {
+    local what=$1 comes=$2 within=$3 work=$4 at=$5 broken; shift 5
+    echo "== $what"
+    within 45 listens || fail "the service does not come back"
+    in_it python3 /braid/infra/ends.py $copies "$work" > /tmp/ends 2>&1 &
+    local program=$!
+    within 30 grep -q "$at" /tmp/ends || { cat /tmp/ends; fail "the program did not get there"; }
+    "$@"
+    broken=$(now)
+    wait $program || true
+    tail -1 /tmp/ends
+    echo "that was $(($(now) - broken)) ms after it was broken"
+    tail -1 /tmp/ends | grep -qE "$comes" || { cat /tmp/ends; fail "this should be: $comes"; }
+    [ $(($(now) - broken)) -le $((within * 1000)) ] || fail "it may take $within s"
+}
+left_clean() {
+    local from; from=$(now)
+    within "${1:-40}" clean || { there; fail "this was left behind"; }
+    echo "nothing was left $(($(now) - from)) ms later"
+}
+
+# try COMMAND...: goes on also when it fails, as the next case may tell more. Then `verdict` has the last word.
+failed=()
+try() {
+    if ! ( "$@" ); then
+        failed+=("${title:-$*}")
+        kill_program "$machine" 2> /dev/null || true
+    fi
+}
+kill_program() { vx machine exec --no-terminal "$1" -- sh -c 'kill -9 $(cat /tmp/pid)'; }
+verdict() {
+    if [ ${#failed[@]} -gt 0 ]; then
+        printf 'FAILED: %s\n' "${failed[@]}"
+        exit 1
+    fi
+    echo "== all of it went as it should"
+}
+# One case: it breaks something as break_it does, and has to leave nothing.
+case_of() { title=$1; try break_it "$@"; title="$1: left behind"; try left_clean "${leaves:-40}"; }

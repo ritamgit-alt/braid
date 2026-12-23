@@ -1,5 +1,6 @@
 """Copies that end in every bad way. The arrays are merged whole, or are as they were at the fork."""
 
+import contextlib
 import os
 import signal
 import threading
@@ -126,6 +127,55 @@ class Ends(Case):
                     if me.number == 0:
                         time.sleep(0.002 * turn)
                 self.assertEqual(small.tolist(), [turn] * 4)
+
+    def test_a_program_that_works_stops_when_a_copy_is_gone_or_fails(self):
+        class Lives(Processes):
+            def ended(self):
+                super().ended()
+                return lambda number: False
+
+        def work(what):
+            start = time.monotonic()
+            with braid.fork(3) as me:
+                for row in me.each(1000):
+                    time.sleep(0.01)
+                    big[row] = 9
+                    if me.number == 1 and time.monotonic() - start > 0.3:
+                        what()
+
+        def fail():
+            raise RuntimeError("it was a Tuesday")
+
+        def die():
+            os.kill(os.getpid(), signal.SIGKILL)
+
+        no_links = mock.patch.object(shares.Shares, "gone", lambda self: frozenset())
+        no_word = mock.patch.object(braid, "_home", Lives)
+        for what, why, without in (
+            (die, braid.CopyLost, no_word),
+            (die, braid.CopyLost, no_links),
+            (fail, braid.CopyFailed, contextlib.nullcontext()),
+        ):
+            with self.subTest(why=why), without:
+                start = time.monotonic()
+                with self.assertRaises(why) as caught:
+                    work(what)
+                self.assertEqual(caught.exception.copy, 1)
+                self.assertLess(time.monotonic() - start, 3)
+                self.kept()
+
+    def test_a_block_can_not_hide_that_a_copy_was_lost(self):
+        with self.assertRaises(braid.CopyFailed):
+            with braid.fork(2) as me:
+                small[me.number] = 9
+                try:
+                    for _ in me.each(500):
+                        if me.number:
+                            raise RuntimeError
+                        time.sleep(0.01)
+                except braid.Error:
+                    pass
+        self.kept()
 
     def test_the_program_gives_a_sign_of_life_while_it_works(self):
         class Counts(Processes):

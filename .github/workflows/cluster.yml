@@ -2,9 +2,12 @@
 # workers. More servers start than are needed, to get four that are close to each other.
 name: cluster
 on:
-  workflow_dispatch:
   push:
-    paths: [infra/join, infra/link, infra/pool, infra/test-speed, infra/timeline, .github/workflows/cluster.yml]
+    paths: [infra/test-speed, infra/timeline]
+  # With workers of which one has another processor: see mixed.yml.
+  workflow_call:
+    inputs:
+      mixed: { type: boolean, required: true }
 permissions:
   contents: read
   actions: read
@@ -12,7 +15,8 @@ concurrency:
   group: cluster
   cancel-in-progress: true
 env:
-  STARTED: 12
+  STARTED: ${{ inputs.mixed && 8 || 12 }}
+  MIXED: ${{ inputs.mixed && 1 || '' }}
 jobs:
   build:
     runs-on: ubuntu-26.04
@@ -39,7 +43,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        number: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        number: ${{ fromJSON(inputs.mixed && '[0, 1, 2, 3, 4, 5, 6, 7]' || '[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]') }}
     runs-on: ubuntu-26.04
     timeout-minutes: 40
     env:
@@ -85,19 +89,19 @@ jobs:
           . ~/virtax/env
           echo "::add-mask::$VIRTAX_API_KEY"
           vx node list
-          FORKS=${FORKS:-30} infra/test-fork
-      - if: steps.met.outputs.role == 'control'
+          ${{ inputs.mixed && 'infra/test-mixed' || 'FORKS=30 infra/test-fork' }}
+      - if: steps.met.outputs.role == 'control' && !inputs.mixed
         env:
           WORKERS: ${{ steps.met.outputs.workers }}
         run: |
           . ~/virtax/env
           infra/timeline journals
-      - if: always() && steps.met.outputs.role == 'control'
+      - if: always() && steps.met.outputs.role == 'control' && !inputs.mixed
         uses: actions/upload-artifact@v4
         with:
           name: journals
           path: journals
-      - if: steps.met.outputs.role == 'control'
+      - if: steps.met.outputs.role == 'control' && !inputs.mixed
         run: |
           . ~/virtax/env
           ROUNDS=2 infra/test-speed

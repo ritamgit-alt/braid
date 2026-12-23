@@ -1,0 +1,14 @@
+# A cluster of which one worker has another processor than the rest, so that it can't run every program's copies.
+# In the middle of a fork another worker is cut off from all others.
+name: mixed
+on:
+  push:
+    paths: [infra/test-mixed, .github/workflows/mixed.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  cluster:
+    uses: ./.github/workflows/cluster.yml
+    with:
+      mixed: true

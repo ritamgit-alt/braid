@@ -1,0 +1,60 @@
+#!/bin/bash
+# Forks programs in a cluster whose last worker has a processor with other features. Where a copy can't start
+# it has to go elsewhere, and later forks of that program may not try there again. Then a worker is cut off
+# from all others in the middle of a fork. The lost copy has to be missed, and the next fork has to work.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+copies=4
+read -ra all <<< "$WORKERS"
+. infra/breaking
+trap 'for at in $WORKERS; do echo "== the service on $at said"; WORKERS=$at infra/on-workers sudo tail -n 60 $log; done' EXIT
+refused() { said "can't run on .* cannot be built on this worker"; }
+
+net=$(vx network create --name fork --json | jq -r .id)
+program_on() {
+    local boot
+    boot=$(vx disk from-image docker.io/library/python:3.12-slim --name fork-boot --json | jq -r .id)
+    vx disk wait "$boot"
+    machine=$(vx machine create "$boot" --name program --on "$1" --cpus 1 --memory 512M --net "eth0=$net" --wait --json -- sleep infinity | jq -r .id)
+    tar -cz python examples infra | vx machine exec --no-terminal --input "$machine" -- sh -c 'mkdir /braid && tar -xz -C /braid'
+    in_it pip install --quiet --root-user-action=ignore numpy
+}
+
+ever=0
+for i in "${!all[@]}"; do
+    echo "== a program on worker-$i"
+    program_on "worker-$i"
+    before=$(refused | awk '{n += $1} END {print n}')
+    in_it python3 /braid/infra/many-forks.py 1 $copies
+    first=$(refused | awk '{n += $1} END {print n}')
+    in_it python3 /braid/infra/many-forks.py 3 $copies
+    after=$(refused | awk '{n += $1} END {print n}')
+    echo "$((first - before)) copies were refused in the first fork, and $((after - first)) in the next three"
+    [ "$after" -eq "$first" ] || fail "a worker was tried again"
+    ever=$((ever + first - before))
+    in_it python3 /braid/examples/render.py --copies 1 --width 320 --height 180 | tee /tmp/one
+    in_it python3 /braid/examples/render.py --copies 6 --width 320 --height 180 | tee /tmp/many
+    [ "$(awk '{print $NF}' /tmp/one)" = "$(awk '{print $NF}' /tmp/many)" ] || fail "the pictures differ"
+    left_clean 60
+    vx machine stop "$machine" --force --wait > /dev/null
+    vx machine remove "$machine" --disks all > /dev/null
+done
+[ $ever -gt 0 ] || fail "every worker ran every copy, so these processors do not differ enough to test this"
+
+# For so many seconds nothing goes in or out of the network that links these servers.
+cut_off() {
+    ssh -n -o BatchMode=yes "$1" "sudo nohup sh -c '
+        iptables -I INPUT -p udp --dport 51820 -j DROP; iptables -I OUTPUT -p udp --sport 51820 -j DROP
+        sleep $2
+        iptables -D INPUT -p udp --dport 51820 -j DROP; iptables -D OUTPUT -p udp --sport 51820 -j DROP
+    ' > /dev/null 2>&1 &"
+}
+program_on worker-0
+leaves=180
+title="worker-1 is cut off for 100 s" try break_it "worker-1 is cut off for 100 s" '^error .*CopyLost' 30 120 works eval 'sleep 1; cut_off "${all[1]}" 100'
+vx node list
+case_of "a fork while it is away" '^right' 90 2 asks true
+vx node list
+leaves=60
+case_of "a fork when it is back" '^right' 60 2 asks true
+verdict

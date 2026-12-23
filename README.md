@@ -15,7 +15,7 @@ with braid.fork(8) as me:
 There is no job to define, nothing to pickle and no data to send out: every copy already has all of
 the program's memory, because it is the program.
 
-**Where this stands (22 December 2026): each copy can be a virtax machine of its own**, forked from the
+**Where this stands (23 December 2026): each copy can be a virtax machine of its own**, forked from the
 one the program runs in, on the same server or on another one of the cluster. The tests do it on a
 cluster of one server and on one of three workers.
 Without virtax the copies are processes on one computer, and the rest works the same.
@@ -103,6 +103,26 @@ cd python/tests && python3 -m unittest
 On Linux, `tests/arena.rs` also demands that the kernel names exactly the pages that were written.
 Elsewhere Braid compares every page, so there that part is not tested.
 
-There are no speed-up figures here on purpose. On the Mac this was written on, a forked process runs
-the example about 30 % faster than the same program unforked, without Braid. Figures from there would
-flatter it.
+## Speed
+
+One picture from `examples/render.py`, drawn in one machine, in copies on the same worker, and in copies on
+three workers. Measured on 22 December 2026 with `infra/test-speed`, on servers of GitHub's with 2 processors
+each. Two of the workers were next to the storage, and the third was 46 ms away.
+
+| Workers | Copies | Short job | Long job |
+|---|---|---|---|
+| 1 | 1 | 71.8 s | 211.5 s |
+| 1 | 2 | 55.3 s | 160.9 s |
+| 3 | 3 | 30.2 s | 81.1 s |
+| 3 | 6 | 21.6 s | 59.2 s |
+
+- **The best of three workers was 2.56 times as fast as the best of one, and 2.72 times with the long job.**
+  With one copy on each worker it was 2.38 and 2.61 times.
+- The short job ran twice, and these are the medians. The two runs were at most 3.3 % apart. The long job
+  ran once. All pictures of one job had the same bytes.
+- An earlier run on other servers, with one worker 65 ms away, gave 2.44 times for the short job.
+- A fork of 4 copies on three workers, from asking until everything was merged, took 1.3 s (median of 30; 1.1
+  to 4.6). On one server it took 0.7 to 1.3 s (medians of 100, on three different servers).
+
+Don't measure this on a Mac: there a forked process runs the example about 30 % faster than the same program
+unforked, also without Braid.

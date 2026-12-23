@@ -22,6 +22,7 @@ import numpy
 
 from . import _native
 from .errors import Conflict, CopyFailed, CopyLost, Error
+from .machines import NoAnswer
 from .shares import Asks, Shares
 
 __all__ = ["Conflict", "CopyFailed", "CopyLost", "Error", "array", "fork", "memory", "zeros"]
@@ -29,6 +30,8 @@ __all__ = ["Conflict", "CopyFailed", "CopyLost", "Error", "array", "fork", "memo
 MOST_COPIES = 64
 #: How long a copy tries to reach the program it came from.
 _REACH = 60
+#: How often the program asks what its copies are while it works, in seconds. A link that ends it sees at once.
+_LOOK = 1
 
 _ELEMENTS = (1, 2, 4, 8, 16)
 _ONE, _SUM_WHOLE, _SUM_FLOAT = range(3)
@@ -119,9 +122,9 @@ def array(values, dtype=None, *, sum=False, name=None):
 class Me:
     """Which copy this is."""
 
-    def __init__(self, number, copies, shares=None):
+    def __init__(self, number, copies, shares=None, look=lambda: None):
         self.number, self.copies = number, copies
-        self._shares, self._loops = shares, 0
+        self._shares, self._look, self._loops = shares, look, 0
 
     def each(self, of, *, least=1):
         """The numbers of `range(of)`, or the items of a list, each in one copy only.
@@ -130,6 +133,9 @@ class Me:
         begins before the others are there. All copies have to run the same loops in the same order.
         Who gets what is different each time: what is done for a number may depend only on the number.
         `least` is how many at least are handed out at once, for loops with very short turns.
+
+        In the program this raises what is wrong when a copy fails or is lost, instead of the next number:
+        nothing will be merged then, so the rest of the work would be in vain.
         """
         items = range(of) if hasattr(of, "__index__") else of
         if least < 1:
@@ -142,6 +148,7 @@ class Me:
                 if start == stop:
                     return
                 for at in range(start, stop):
+                    self._look()
                     yield items[at]
 
         return turns()
@@ -162,7 +169,8 @@ class Me:
 class fork:
     """Goes on in `copies` copies of the program, this one among them, until the block ends.
 
-    After its own part the program waits for the others, at most `timeout` seconds if that is set.
+    After its own part the program waits for the others, at most `timeout` seconds if that is set. When a copy
+    fails or is lost it stops there, or already in the middle of its part if that is a loop over `each`.
     """
 
     def __init__(self, copies, *, timeout=None):
@@ -170,6 +178,8 @@ class fork:
             raise ValueError(f"a fork can have 1 to {MOST_COPIES} copies, not {copies}")
         self._copies, self._timeout = copies, timeout
         self.changed = None
+        self._waiting = self._wrong = None
+        self._seen, self._looked = frozenset(), 0.0
 
     def __enter__(self):
         global _forked
@@ -209,7 +219,7 @@ class fork:
             shares.serve()
         self._shares = shares
         _forked = True
-        return Me(number, self._copies, shares)
+        return Me(number, self._copies, shares) if number else Me(0, self._copies, shares, self._look)
 
     def __exit__(self, kind, value, trace):
         global _forked
@@ -219,12 +229,12 @@ class fork:
         try:
             if kind is None:
                 self._join()
-            else:
-                _native.give_up(self._waiting)
         except BaseException:
             kind = Error
             raise
         finally:
+            if self._waiting is not None:
+                _native.give_up(self._waiting)
             self._shares.close()
             self._home.stop(kind is None, patience=5.0 if kind is None else 0.0)
             if kind is not None:
@@ -253,27 +263,55 @@ class fork:
             finally:
                 os._exit(code)
 
-    def _join(self):
-        waiting, missing = self._waiting, (ctypes.c_uint32 * self._copies)()
-        start = time.monotonic()
+    def _left(self, milliseconds):
+        """Waits, and returns the copies that have not reported. Those are none once a copy failed."""
+        missing, nobody = (ctypes.c_uint32 * self._copies)(), None
+        # In this order: a copy that has ended and is missing after that will never report.
         try:
-            while True:
-                # In this order: a copy that has ended and is missing after that will never report.
-                ended, gone = self._home.ended(), self._shares.gone()
-                left = _native.wait(waiting, 50, missing, self._copies)
-                if not left:
-                    break
-                for number in missing[:left]:
-                    if ended(number) or number in gone:
-                        raise CopyLost(number, "ended before its work was done")
-                if self._timeout is not None and time.monotonic() - start >= self._timeout:
-                    raise CopyLost(missing[0], f"was not done {self._timeout} seconds after this program")
-        except BaseException:
-            _native.give_up(waiting)
+            ended = self._home.ended()
+        except NoAnswer as error:
+            nobody = error
+        gone = self._shares.gone()
+        left = missing[: _native.wait(self._waiting, milliseconds, missing, self._copies)]
+        for number in left:
+            if number in gone or (nobody is None and ended(number)):
+                raise CopyLost(number, "ended before its work was done")
+        return left, nobody
+
+    def _look(self):
+        """What the program does between two pieces of its work: it raises what is wrong with a copy."""
+        gone, now = self._shares.gone(), time.monotonic()
+        if gone is self._seen and now - self._looked < _LOOK:
+            return
+        self._seen, self._looked = gone, now
+        try:
+            self._left(0)
+            if _native.failed(self._waiting):
+                self._take_in()
+        except Error as error:
+            # The block may catch this, but it can't end well any more.
+            self._wrong = error
             raise
-        joined = _native.Joined()
-        found = _native.join(_memory.arena, waiting, joined, missing)
-        who = missing[: joined.copies]
+
+    def _join(self):
+        if self._wrong is not None:
+            raise self._wrong
+        start = time.monotonic()
+        while True:
+            left, nobody = self._left(50)
+            if not left:
+                return self._take_in()
+            if nobody is not None:
+                raise nobody
+            if self._timeout is not None and time.monotonic() - start >= self._timeout:
+                raise CopyLost(left[0], f"was not done {self._timeout} seconds after this program")
+
+    def _take_in(self):
+        """Merges what the copies reported, or raises why that can't be."""
+        waiting, self._waiting = self._waiting, None
+        joined, which = _native.Joined(), (ctypes.c_uint32 * self._copies)()
+        found = _native.join(_memory.arena, waiting, joined, which)
+        who = which[: joined.copies]
         if found == 1:
             raise Conflict(*_memory.element(joined.at), who)
         if found == 2:

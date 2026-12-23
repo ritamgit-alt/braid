@@ -36,6 +36,8 @@ jobs:
           - { pool: 64GiB }
           # Too small for 100 forks: here Braid has to refuse one in time, and still clean up.
           - { pool: 10GiB, full: 1 }
+          # Here things are broken on purpose, after a few forks that go well.
+          - { pool: 64GiB, break: 1 }
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
@@ -61,9 +63,9 @@ jobs:
             braidd/target
           key: ${{ steps.built.outputs.cache-primary-key }}
       # For servers elsewhere, which then run what was tested here: see infra/cloud.
-      - if: ${{ !matrix.full }}
+      - if: ${{ !matrix.full && !matrix.break }}
         run: mkdir linux && cp python/braid/libbraid.so braidd/target/x86_64-unknown-linux-gnu/release/braidd linux/
-      - if: ${{ !matrix.full }}
+      - if: ${{ !matrix.full && !matrix.break }}
         uses: actions/upload-artifact@v4
         with:
           name: linux
@@ -72,8 +74,8 @@ jobs:
       - run: |
           . ~/virtax/env
           echo "::add-mask::$VIRTAX_API_KEY"
-          FULL=${{ matrix.full }} infra/test-fork
-      - if: ${{ !matrix.full }}
+          FULL=${{ matrix.full }} FORKS=${{ matrix.break && 5 || 100 }} infra/test-fork
+      - if: ${{ matrix.break }}
         name: Break things
         run: |
           . ~/virtax/env

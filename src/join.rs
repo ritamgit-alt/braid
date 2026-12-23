@@ -157,6 +157,11 @@ impl Waiting {
         }
     }
 
+    /// Whether a copy has said that it failed.
+    pub fn failed(&self) -> bool {
+        self.shared.reports().iter().any(|report| matches!(report, Some(Report::Failed(_))))
+    }
+
     /// Closes the gate and gives the reports, from copy 1 on.
     pub fn finish(self) -> Vec<Option<Report>> {
         std::mem::take(&mut *self.shared.reports())

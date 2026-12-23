@@ -5,86 +5,36 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 copies=4
-log=/var/lib/virtax/services/host/braid/log
 machine=$(vx machine list --json | jq -r '.machines[] | select(.name == "program") | .id')
 vx machine exec --no-terminal --input "$machine" -- sh -c 'cat > /braid/infra/ends.py' < infra/ends.py
-in_it() { vx machine exec --no-terminal "$machine" --env BRAID_COPIES=machines --env PYTHONPATH=/braid/python -- "$@"; }
 trap 'echo "== the service said"; infra/on-workers sudo tail -n 150 $log' EXIT
 
-now() { date +%s%3N; }
-# Until COMMAND says yes, at most so many seconds.
-within() {
-    local until=$(($(now) + $1 * 1000)); shift
-    until "$@"; do [ "$(now)" -lt "$until" ] || return 1; sleep 0.05; done
-}
-fail() { echo "FAILED: $*"; exit 1; }
-listens() { in_it python3 -c 'import socket; socket.create_connection(("169.254.70.77", 7077), 1)' 2> /dev/null; }
-there() {
-    vx machine list --json | jq -r '.machines[] | "machine \(.name)"'
-    vx point list --json | jq -r '.points[] | "point \(.name)"'
-    vx disk list --json | jq -r '.disks[] | "disk \(.name)"'
-}
-clean() { [ "$(there | sort)" = $'disk fork-boot\nmachine program' ]; }
-copy() { vx machine list --json | jq -r --arg name "braid-$1-" '.machines[] | select((.name | startswith($name)) and .phase == "running") | .id' | tail -1; }
-said() { infra/on-workers sudo cat $log | grep -c "$1" || true; }
-
-# break_it WHAT COMES WITHIN WORK AT COMMAND...: COMMAND is run once the program that works for WORK seconds
-# has said AT. Its last line has to be like COMES, and come WITHIN so many seconds after that.
-break_it() {
-    local what=$1 comes=$2 within=$3 work=$4 at=$5 broken; shift 5
-    echo "== $what"
-    within 45 listens || fail "the service does not come back"
-    in_it python3 /braid/infra/ends.py $copies "$work" > /tmp/ends 2>&1 &
-    local program=$!
-    within 30 grep -q "$at" /tmp/ends || { cat /tmp/ends; fail "the program did not get there"; }
-    "$@"
-    broken=$(now)
-    wait $program || true
-    tail -1 /tmp/ends
-    echo "that was $(($(now) - broken)) ms after it was broken"
-    tail -1 /tmp/ends | grep -qE "$comes" || { cat /tmp/ends; fail "this should be: $comes"; }
-    [ $(($(now) - broken)) -le $((within * 1000)) ] || fail "it may take $within s"
-}
-left_clean() {
-    local from; from=$(now)
-    within "${1:-40}" clean || { there; fail "this was left behind"; }
-    echo "nothing was left $(($(now) - from)) ms later"
-}
+. infra/breaking
 
 crash() { infra/on-workers sudo pkill -9 -x braidd; }
-kill_program() { vx machine exec --no-terminal "$1" -- sh -c 'kill -9 $(cat /tmp/pid)'; }
 stop() { vx machine stop "$1" --force --wait > /dev/null; }
+went_on() { [ "$(said 'goes on after the service was started again, with 3 of 3 copies')" -ge 1 ] || fail "it did not go on with the fork"; }
 
-break_it "the service crashes while the copies work" '^right' 25 5 works crash
-[ "$(said 'goes on after the service was started again, with 3 of 3 copies')" -ge 1 ] || fail "it did not go on with the fork"
-left_clean
-break_it "a copy's program is killed" '^error .*CopyLost: copy 2 ' 3 60 works eval 'sleep 1; kill_program $(copy 2)'
-left_clean
-break_it "a copy's machine is stopped" '^error .*CopyLost: copy 3 ' 5 60 works eval 'sleep 1; stop $(copy 3)'
-left_clean
-for ms in 50 250 450 650; do
-    break_it "the service crashes $ms ms after the program asked for a fork" '^(right|error)' 50 1 asks eval "sleep 0.$(printf %03d $ms); crash"
-    left_clean 60
+case_of "the service crashes while the copies work" '^right' 25 5 works crash
+title="it goes on with that fork" try went_on
+case_of "a copy's program is killed" '^error .*CopyLost: copy 2 ' 3 60 works eval 'sleep 1; kill_program $(copy 2)'
+case_of "a copy's machine is stopped" '^error .*CopyLost: copy 3 ' 5 60 works eval 'sleep 1; stop $(copy 3)'
+for ms in 050 250 450 650; do
+    leaves=60 case_of "the service crashes $ms ms after the program asked for a fork" '^(right|error)' 50 1 asks eval "sleep 0.$ms; crash"
 done
 
-echo "== the program is killed, and started again at once"
-within 45 listens || fail "the service does not come back"
-in_it python3 /braid/infra/ends.py $copies 60 > /tmp/ends 2>&1 &
-within 30 grep -q works /tmp/ends || fail "the program did not get there"
-sleep 1
-kill_program "$machine"
-wait $! || true
-break_it "that one" '^right' 15 1 asks true
-left_clean
+begin_long() {
+    within 45 listens || fail "the service does not come back"
+    in_it python3 /braid/infra/ends.py $copies 60 > /tmp/ends 2>&1 &
+    within 30 grep -q works /tmp/ends || { cat /tmp/ends; fail "the program did not get there"; }
+    sleep 1
+}
+killed() { echo "== the program is killed, and started again at once"; begin_long; kill_program "$machine"; wait; }
+title="the program is killed" try killed
+case_of "it is started again at once" '^right' 15 1 asks true
 
-echo "== the program's machine is stopped"
-in_it python3 /braid/infra/ends.py $copies 60 > /tmp/ends 2>&1 &
-within 30 grep -q works /tmp/ends || fail "the program did not get there"
-sleep 1
-stop "$machine"
-left_clean 20
-wait $! || true
+stopped() { echo "== the program's machine is stopped"; begin_long; stop "$machine"; left_clean 20; wait; }
+title="the program's machine is stopped" try stopped
 vx machine start "$machine" --wait > /dev/null
-break_it "after all that" '^right' 15 1 asks true
-left_clean
-echo "== all of it went as it should"
+case_of "a fork after all that" '^right' 15 1 asks true
+verdict

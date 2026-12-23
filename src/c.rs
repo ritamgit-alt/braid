@@ -145,6 +145,15 @@ pub unsafe extern "C" fn braid_wait(waiting: *const Waiting, milliseconds: u32, 
     })
 }
 
+/// Whether a copy has said that it failed: 1 or 0. Then nothing will be merged, and `braid_join` says why.
+///
+/// # Safety
+/// `waiting` is from `braid_receive`.
+#[no_mangle]
+pub unsafe extern "C" fn braid_failed(waiting: *const Waiting) -> i32 {
+    guard(-1, || Ok((*waiting).failed().into()))
+}
+
 /// # Safety
 /// `waiting` is from `braid_receive`, and is not used again.
 #[no_mangle]
