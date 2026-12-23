@@ -37,6 +37,65 @@ fn few(threads: c_uint) -> c_uint {
     if Some(threads) == region::threads() { 0 } else { threads }
 }
 
+/// Any other region. The loops in it are of the kinds below, or the compiler has shared them out by itself.
+#[no_mangle]
+pub unsafe extern "C" fn GOMP_parallel(body: Body, data: *mut c_void, threads: c_uint, flags: c_uint) {
+    let real = real!(GOMP_parallel: fn(Body, *mut c_void, c_uint, c_uint));
+    if !region::is_real() {
+        never_apart("a parallel region inside");
+        return real(body, data, 1, flags);
+    }
+    let here = 0u8;
+    region::parallel(body, data, threads, black_box(&here) as *const u8 as usize, || {
+        real(body, data, few(threads), flags)
+    });
+}
+
+macro_rules! starts {
+    ($($name:ident)*) => {$(
+        #[no_mangle]
+        pub unsafe extern "C" fn $name(
+            start: c_long, end: c_long, step: c_long, chunk: c_long, from: *mut c_long, to: *mut c_long,
+        ) -> bool {
+            if region::is_real() {
+                let real = real!($name: fn(c_long, c_long, c_long, c_long, *mut c_long, *mut c_long) -> bool);
+                return real(start, end, step, chunk, from, to);
+            }
+            let Some(piece) = region::enter(Loop::new(start, end, step, chunk)) else { return false };
+            (*from, *to) = (piece.0 as c_long, piece.1 as c_long);
+            true
+        }
+    )*};
+}
+
+starts! {
+    GOMP_loop_dynamic_start GOMP_loop_guided_start
+    GOMP_loop_nonmonotonic_dynamic_start GOMP_loop_nonmonotonic_guided_start
+}
+
+/// The same for numbers without signs. `up` says which way the loop goes.
+macro_rules! starts_unsigned {
+    ($($name:ident)*) => {$(
+        #[no_mangle]
+        pub unsafe extern "C" fn $name(
+            up: bool, start: u64, end: u64, step: u64, chunk: u64, from: *mut u64, to: *mut u64,
+        ) -> bool {
+            if region::is_real() {
+                let real = real!($name: fn(bool, u64, u64, u64, u64, *mut u64, *mut u64) -> bool);
+                return real(up, start, end, step, chunk, from, to);
+            }
+            let Some(piece) = region::enter(Loop::unsigned(up, start, end, step, chunk)) else { return false };
+            (*from, *to) = piece;
+            true
+        }
+    )*};
+}
+
+starts_unsigned! {
+    GOMP_loop_ull_dynamic_start GOMP_loop_ull_guided_start
+    GOMP_loop_ull_nonmonotonic_dynamic_start GOMP_loop_ull_nonmonotonic_guided_start
+}
+
 macro_rules! nexts {
     ($($name:ident)*) => {$(
         #[no_mangle]
@@ -54,6 +113,8 @@ macro_rules! nexts {
 nexts! {
     GOMP_loop_dynamic_next GOMP_loop_guided_next
     GOMP_loop_nonmonotonic_dynamic_next GOMP_loop_nonmonotonic_guided_next
+    GOMP_loop_ull_dynamic_next GOMP_loop_ull_guided_next
+    GOMP_loop_ull_nonmonotonic_dynamic_next GOMP_loop_ull_nonmonotonic_guided_next
 }
 
 #[no_mangle]
@@ -120,7 +181,6 @@ never_aparts! {
     GOMP_taskyield(), "tasks";
     GOMP_taskgroup_start(), "tasks";
     GOMP_taskgroup_end(), "tasks";
-    GOMP_parallel(body: Body, data: *mut c_void, threads: c_uint, flags: c_uint), "a parallel region inside";
 }
 
 #[no_mangle]

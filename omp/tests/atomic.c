@@ -1,4 +1,4 @@
-// change the global variable shared_count: Threads can add to one number at the same time, and copies can't.
+// change the global variable shared_count: Threads can add to one number at the same time, and copies can not.
 #include "work.h"
 #define N 600
 long shared_count;

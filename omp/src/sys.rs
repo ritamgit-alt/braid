@@ -125,11 +125,14 @@ macro_rules! real {
 
 /// The file that the code at this address is from, and the function if it has a name there.
 pub fn symbol(at: usize) -> (String, Option<String>) {
-    let mut it = Symbol { file: std::ptr::null(), base: std::ptr::null_mut(), name: std::ptr::null(), at: std::ptr::null_mut() };
+    let (none, nowhere) = (std::ptr::null(), std::ptr::null_mut());
+    let mut it = Symbol { file: none, base: nowhere, name: none, at: nowhere };
     if unsafe { dladdr(at as *const c_void, &mut it) } == 0 {
         return (String::new(), None);
     }
-    let text = |at: *const c_char| (!at.is_null()).then(|| unsafe { CStr::from_ptr(at) }.to_string_lossy().into_owned());
+    let text = |at: *const c_char| {
+        (!at.is_null()).then(|| unsafe { CStr::from_ptr(at) }.to_string_lossy().into_owned())
+    };
     let file = text(it.file).unwrap_or_default();
     let name = text(it.name).or_else(|| look_up(&file, at.wrapping_sub(it.base as usize), at));
     (file, name)
@@ -151,7 +154,10 @@ fn look_up(file: &str, offset: usize, at: usize) -> Option<String> {
     const ALWAYS_THERE: usize = 2;
     let at = if number(16, 2)? == ALWAYS_THERE { at } else { offset };
     let (sections, size, count) = (number(40, 8)?, number(58, 2)?, number(60, 2)?);
-    let place = |section: usize| Some((number(sections + section * size + 24, 8)?, number(sections + section * size + 32, 8)?));
+    let place = |section: usize| {
+        let head = sections + section * size;
+        Some((number(head + 24, 8)?, number(head + 32, 8)?))
+    };
     const SYMBOLS: usize = 2;
     let table = (0..count).find(|section| number(sections + section * size + 4, 4) == Some(SYMBOLS))?;
     let ((from, len), (names, _)) = (place(table)?, place(number(sections + table * size + 40, 4)?)?);

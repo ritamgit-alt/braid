@@ -197,12 +197,14 @@ fn serve(woken: UnixStream) {
     let mut word = Instant::now() + minute;
     loop {
         let look = |file: c_int, events| Poll { file, events, found: 0 };
-        let mut files = vec![look(woken.as_raw_fd(), POLLIN), look(listener.as_ref().map_or(-1, |it| it.as_raw_fd()), POLLIN)];
+        // The kernel leaves out what is -1.
+        let door = listener.as_ref().map_or(-1, |it| it.as_raw_fd());
+        let mut files = vec![look(woken.as_raw_fd(), POLLIN), look(door, POLLIN)];
         files.extend(links.iter().map(|link| {
             look(link.stream.as_raw_fd(), if link.output.is_empty() { POLLIN } else { POLLIN | POLLOUT })
         }));
-        let long = if here.is_some() { word.saturating_duration_since(Instant::now()).as_millis() as c_int } else { -1 };
-        unsafe { poll(files.as_mut_ptr(), files.len() as _, long) };
+        let left = word.saturating_duration_since(Instant::now()).as_millis() as c_int;
+        unsafe { poll(files.as_mut_ptr(), files.len() as _, if here.is_some() { left } else { -1 }) };
         if let (Some(here), true) = (&here, Instant::now() >= word) {
             here();
             word = Instant::now() + minute;
@@ -240,7 +242,8 @@ fn serve(woken: UnixStream) {
         });
         while board.turn.is_none() {
             let Some(number) = queue.pop_front() else { break };
-            if let Some(link) = links.iter_mut().find(|link| link.waits && link.who == Some((number, board.life(number)))) {
+            let who = Some((number, board.life(number)));
+            if let Some(link) = links.iter_mut().find(|link| link.waits && link.who == who) {
                 link.waits = false;
                 board.turn = Some(number);
                 link.answer(&board.ends.iter().map(Vec::as_slice).collect::<Vec<_>>());

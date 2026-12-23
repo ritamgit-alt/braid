@@ -18,7 +18,7 @@ for source in "$@"; do
     code=$? took=$((($(date +%s%N) - start) / 1000000))
     good=yes
     [ $code = 0 ] || good="it ended with $code"
-    [ "$(sort "$out/plain")" = "$(sort "$out/split")" ] || good="it printed something else"
+    cmp -s <(sort "$out/plain") <(sort "$out/split") || good="it printed something else"
     [ "$(sort "$out/plain.err")" = "$(grep -v '^braid: ' "$out/said" | sort)" ] || good="it wrote something else to stderr"
     if [ "$wanted" = split ]; then
         if grep -q 'runs in one machine' "$out/said" || ! grep -q ' came home' "$out/said"; then good="it was not split"; fi
@@ -30,7 +30,7 @@ for source in "$@"; do
     else
         failed=1
         echo "WRONG $name, $took ms: $good"
-        diff <(sort "$out/plain") <(sort "$out/split") | head -5
+        diff -a <(sort "$out/plain") <(sort "$out/split") | head -5
         head -20 "$out/said"
     fi
 done

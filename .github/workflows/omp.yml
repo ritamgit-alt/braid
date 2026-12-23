@@ -15,5 +15,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: cd omp && cargo build --release --offline && nm -D --defined-only target/release/libbraid_omp.so | awk '{print $3}' | sort | tr '\n' ' '
       - run: omp/test
+      - run: cd omp && cargo test --release --offline
+        if: always()
       - run: cd omp && cargo clippy --offline --all-targets -- -D warnings
         if: always()

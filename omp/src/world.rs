@@ -82,6 +82,7 @@ struct Mapped {
     span: Span,
     shared: bool,
     writable: bool,
+    runs: bool,
     at: usize,
     path: String,
 }
@@ -101,8 +102,8 @@ fn maps() -> Option<Vec<Mapped>> {
         let rights = words.next()?;
         let at = number(words.next()?)?;
         let path = words.nth(2).unwrap_or("").trim().to_owned();
-        let (shared, writable) = (rights.ends_with('s'), rights.starts_with("rw"));
-        Some(Mapped { span: (number(from)?, number(to)?), shared, writable, at, path })
+        let (shared, writable, runs) = (rights.ends_with('s'), rights.starts_with("rw"), rights.starts_with("r-x"));
+        Some(Mapped { span: (number(from)?, number(to)?), shared, writable, runs, at, path })
     };
     text.lines().map(line).collect()
 }
@@ -112,7 +113,8 @@ fn objects() -> (Vec<Span>, Vec<Span>) {
     struct Found(Vec<Span>, Vec<Span>);
     extern "C" fn each(it: *const Loaded, _: usize, found: *mut c_void) -> c_int {
         let (it, found) = unsafe { (&*it, &mut *found.cast::<Found>()) };
-        let name = if it.name.is_null() { String::new() } else { unsafe { CStr::from_ptr(it.name) }.to_string_lossy().into() };
+        let name = unsafe { it.name.as_ref() }.map(|name| unsafe { CStr::from_ptr(name) }.to_string_lossy());
+        let name = name.unwrap_or_default();
         let parts = unsafe { slice::from_raw_parts(it.parts, it.count.into()) };
         let here = each as *const () as usize;
         let spans = |part: &Part| {
@@ -144,6 +146,43 @@ fn without(span: Span, others: &[Span]) -> Vec<Span> {
     }
     left.dedup();
     left
+}
+
+/// Whether the program or a library of its own has atomic instructions: a compiler puts them right where threads
+/// change one number together, so nothing else tells.
+pub fn has_atomics() -> bool {
+    let own = objects().1;
+    let maps = maps().unwrap_or_default().into_iter().filter(|it| it.runs);
+    let code = |it: Mapped| own.iter().any(|span| span.0 < it.span.1 && it.span.0 < span.1).then_some(it.span);
+    maps.filter_map(code).any(|(from, to)| {
+        any_atomic(unsafe { slice::from_raw_parts(from as *const u8, to - from) })
+    })
+}
+
+/// Looks for x86's `lock` in front of an instruction that can have it, and that changes memory.
+fn any_atomic(code: &[u8]) -> bool {
+    const LOCK: u8 = 0xf0;
+    code.windows(6).any(|at| {
+        if at[0] != LOCK {
+            return false;
+        }
+        let mut rest = &at[1..];
+        // The size of the number and the high registers come first.
+        if rest[0] == 0x66 {
+            rest = &rest[1..];
+        }
+        if rest[0] & 0xf0 == 0x40 {
+            rest = &rest[1..];
+        }
+        let rest = match rest {
+            [0x0f, 0xab | 0xb0 | 0xb1 | 0xb3 | 0xba | 0xbb | 0xc0 | 0xc1 | 0xc7, rest @ ..] => rest,
+            [0x80 | 0x81 | 0x83 | 0x86 | 0x87 | 0xf6 | 0xf7 | 0xfe | 0xff, rest @ ..] => rest,
+            [first, rest @ ..] if *first < 0x38 && first & 7 < 2 => rest,
+            _ => return false,
+        };
+        const REGISTER: u8 = 3;
+        rest[0] >> 6 != REGISTER
+    })
 }
 
 impl World {
@@ -240,7 +279,8 @@ impl World {
         let free = available().ok_or("/proc/meminfo can't be read")?;
         // Now for the base, and later once more for what is written.
         if need > free / 10 * 9 {
-            return Err(format!("it needs {} MiB for a second copy of its memory, and {} are free", need >> 20, free >> 20));
+            let (need, free) = (need >> 20, free >> 20);
+            return Err(format!("it needs {need} MiB for a second copy of its memory, and {free} are free"));
         }
         for (span, there) in new.into_iter().zip(there) {
             views.push(self.adopt(span, &there)?);
@@ -335,6 +375,15 @@ impl World {
         }))
     }
 
+    /// The opposite of what was changed: with it the memory becomes the base again, also from a later one.
+    pub fn way_back(&self) -> Result<Patch, String> {
+        let written = self.written()?;
+        Ok(Patch::over(0, &self.layout, &written, |place| unsafe {
+            let base = slice::from_raw_parts(self.base.add(place.start), place.len());
+            (slice::from_raw_parts(self.mine(place.start) as *const u8, place.len()), base)
+        }))
+    }
+
     /// Takes in every patch, the program's own among them, or says why that can't be and changes nothing.
     pub fn take_in(&mut self, patches: Vec<Patch>) -> Result<Result<(), Refused>, String> {
         let end = self.views.last().map_or(STACK, |view| view.at + view.len);
@@ -379,6 +428,17 @@ impl World {
             _ => format!("memory at {mine:#x}"),
         }
     }
+}
+
+#[test]
+fn atomics_are_found() {
+    let lock_cmpxchg = [0x90, 0xf0, 0x48, 0x0f, 0xb1, 0x14, 0x25, 0, 0];
+    let lock_add = [0xf0, 0x01, 0x07, 0x90, 0x90, 0x90];
+    let lock_inc_word = [0xf0, 0x66, 0x41, 0xff, 0x00, 0x90, 0x90];
+    assert!(any_atomic(&lock_cmpxchg) && any_atomic(&lock_add) && any_atomic(&lock_inc_word));
+    // The same bytes as part of a number, and with a register, which can't be.
+    assert!(!any_atomic(&[0xb8, 0xf0, 0x12, 0x34, 0x56, 0x90, 0x90, 0x90]));
+    assert!(!any_atomic(&[0xf0, 0x01, 0xc0, 0x90, 0x90, 0x90, 0x90]));
 }
 
 unsafe fn copy_page(from: usize, to: usize) {
