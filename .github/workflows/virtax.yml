@@ -6,6 +6,8 @@ permissions:
   contents: read
 jobs:
   machine:
+    # A commit can put this off to a later one, as it takes half an hour of GitHub's time.
+    if: ${{ !contains(github.event.head_commit.message, '[no machines]') }}
     runs-on: ubuntu-26.04
     timeout-minutes: 12
     steps:

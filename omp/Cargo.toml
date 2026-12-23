@@ -1,0 +1,16 @@
+[package]
+name = "braid-omp"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.71"
+description = "Runs the parallel loops of an unmodified OpenMP program in many virtax machines."
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+braid = { path = ".." }
+
+[profile.release]
+panic = "abort"

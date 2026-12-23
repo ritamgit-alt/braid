@@ -1,0 +1,37 @@
+#!/bin/bash
+# Runs every program in tests/ as it is, and split into copies that are processes. Both have to print the same.
+# The first line of each says what is expected: `split`, or why it can't be.
+set -u
+cd "$(dirname "$0")"
+export BRAID_COPIES=${BRAID_COPIES:-processes} BRAID_LOG=1 BRAID_LEAST=${BRAID_LEAST:-0.5}
+copies=${COPIES:-4} out=$(mktemp -d) failed=0
+trap 'rm -rf "$out"' EXIT
+[ $# -gt 0 ] || set -- tests/*.c tests/*.cpp
+for source in "$@"; do
+    name=$(basename "${source%.*}") compiler=gcc
+    [ "${source##*.}" = c ] || compiler=g++
+    $compiler -O2 -g -fopenmp "$source" -o "$out/$name" -lm || exit 1
+    line=$(head -1 "$source") && wanted=${line#// } && wanted=${wanted%%:*}
+    "$out/$name" > "$out/plain" 2> "$out/plain.err"
+    start=$(date +%s%N)
+    timeout 60 ./braid "$copies" "$out/$name" > "$out/split" 2> "$out/said"
+    code=$? took=$((($(date +%s%N) - start) / 1000000))
+    good=yes
+    [ $code = 0 ] || good="it ended with $code"
+    [ "$(sort "$out/plain")" = "$(sort "$out/split")" ] || good="it printed something else"
+    [ "$(sort "$out/plain.err")" = "$(grep -v '^braid: ' "$out/said" | sort)" ] || good="it wrote something else to stderr"
+    if [ "$wanted" = split ]; then
+        if grep -q 'runs in one machine' "$out/said" || ! grep -q ' came home' "$out/said"; then good="it was not split"; fi
+    else
+        grep -q "runs in one machine: .*$wanted" "$out/said" || good="it did not say: $wanted"
+    fi
+    if [ "$good" = yes ]; then
+        echo "ok    $name, $took ms"
+    else
+        failed=1
+        echo "WRONG $name, $took ms: $good"
+        diff <(sort "$out/plain") <(sort "$out/split") | head -5
+        head -20 "$out/said"
+    fi
+done
+exit $failed

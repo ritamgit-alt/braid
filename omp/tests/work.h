@@ -1,0 +1,21 @@
+// Shared by the test programs: work that takes its time, and a number that says what is in an array.
+#include <math.h>
+#include <omp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef TURNS
+#define TURNS 150000 // about 3 ms
+#endif
+
+static double work(long i) {
+    double x = i;
+    for (int k = 0; k < TURNS; k++) x = sin(x) + i;
+    return x;
+}
+
+static unsigned long mix(unsigned long hash, const void *at, size_t len) {
+    for (const unsigned char *p = at, *end = p + len; p < end; p++) hash = (hash ^ *p) * 1099511628211u;
+    return hash;
+}

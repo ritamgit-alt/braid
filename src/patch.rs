@@ -1,6 +1,7 @@
 //! What one copy changed since the fork, and how the changes of many copies go together.
 
 use std::fmt;
+use std::ops::Range;
 
 /// The unit in which memory is looked at. Regions start on its edges.
 pub const PAGE: usize = 4096;
@@ -97,6 +98,14 @@ impl Patch {
     /// What differs between `base` and `mine` in the pages `written`, which are in rising order.
     pub fn new(copy: u32, layout: &Layout, base: &[u8], mine: &[u8], written: &[usize]) -> Patch {
         assert_eq!(base.len(), mine.len());
+        Patch::over(copy, layout, written, |place| (&base[place.clone()], &mine[place]))
+    }
+
+    /// The same for memory that is not in one piece. `both` gives a part of the base, never more than a page of
+    /// one region, and that part as it is now.
+    pub fn over<'a>(
+        copy: u32, layout: &Layout, written: &[usize], both: impl Fn(Range<usize>) -> (&'a [u8], &'a [u8]),
+    ) -> Patch {
         let mut patch = Patch { copy, runs: Vec::new(), data: Vec::new() };
         for region in layout.regions() {
             let (at, end) = (region.at as usize, region.end() as usize);
@@ -105,7 +114,8 @@ impl Patch {
             let first = patch.runs.len();
             for page in written[from..].iter().take_while(|page| **page * PAGE < end) {
                 let place = page * PAGE..((page + 1) * PAGE).min(end);
-                let (at, base, mine) = (place.start, &base[place.clone()], &mine[place]);
+                let at = place.start;
+                let (base, mine) = both(place);
                 if base == mine {
                     continue;
                 }
@@ -149,6 +159,11 @@ impl Patch {
             }
         }
         self.runs.push(Run { at, len });
+    }
+
+    /// What the copy changed: where each run starts, and its new bytes. They are in order and apart.
+    pub fn runs(&self) -> impl Iterator<Item = (u64, &[u8])> + '_ {
+        self.pieces().map(|(run, place)| (run.at, &self.data[place]))
     }
 
     /// How many bytes of elements the copy changed.
@@ -208,7 +223,7 @@ impl Patch {
     }
 
     /// Each run with its place in the data.
-    fn pieces(&self) -> impl Iterator<Item = (Run, std::ops::Range<usize>)> + '_ {
+    fn pieces(&self) -> impl Iterator<Item = (Run, Range<usize>)> + '_ {
         self.runs.iter().scan(0, |from, run| {
             let place = *from..*from + run.len as usize;
             *from = place.end;

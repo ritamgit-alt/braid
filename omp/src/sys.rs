@@ -1,0 +1,134 @@
+//! What is used of the C library and its loader.
+
+use std::ffi::{c_char, c_int, c_short, c_ulong, c_void, CStr};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub const READ_WRITE: c_int = 1 | 2;
+pub const SHARED: c_int = 0x01;
+pub const PRIVATE: c_int = 0x02;
+pub const FIXED: c_int = 0x10;
+pub const ANONYMOUS: c_int = 0x20;
+/// Linux otherwise takes the whole of a mapping for memory that will be used.
+pub const NORESERVE: c_int = 0x4000;
+pub const DONTNEED: c_int = 4;
+pub const PUNCH_HOLE: c_int = 1 | 2;
+pub const NEXT: *mut c_void = -1isize as *mut c_void;
+pub const POLLIN: c_short = 1;
+pub const POLLOUT: c_short = 4;
+pub const SIGKILL: c_int = 9;
+pub const NOHANG: c_int = 1;
+
+/// A type of C whose size is enough to know.
+#[repr(C, align(16))]
+pub struct Room([u8; 256]);
+
+impl Room {
+    pub const fn new() -> Room {
+        Room([0; 256])
+    }
+}
+
+#[repr(C)]
+pub struct Symbol {
+    pub file: *const c_char,
+    pub base: *mut c_void,
+    pub name: *const c_char,
+    pub at: *mut c_void,
+}
+
+/// The start of dl_phdr_info.
+#[repr(C)]
+pub struct Loaded {
+    pub base: usize,
+    pub name: *const c_char,
+    pub parts: *const Part,
+    pub count: u16,
+}
+
+#[repr(C)]
+pub struct Part {
+    pub kind: u32,
+    pub flags: u32,
+    pub offset: u64,
+    pub at: u64,
+    pub physical: u64,
+    pub file_len: u64,
+    pub len: u64,
+    pub align: u64,
+}
+
+#[repr(C)]
+pub struct Poll {
+    pub file: c_int,
+    pub events: c_short,
+    pub found: c_short,
+}
+
+pub type Start = extern "C" fn(*mut c_void) -> *mut c_void;
+
+extern "C" {
+    pub fn mmap(at: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
+    pub fn madvise(at: *mut c_void, len: usize, advice: c_int) -> c_int;
+    pub fn memfd_create(name: *const c_char, flags: u32) -> c_int;
+    pub fn fallocate(file: c_int, mode: c_int, at: i64, len: i64) -> c_int;
+    pub fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    pub fn dladdr(at: *const c_void, symbol: *mut Symbol) -> c_int;
+    pub fn dl_iterate_phdr(
+        each: extern "C" fn(*const Loaded, usize, *mut c_void) -> c_int, data: *mut c_void,
+    ) -> c_int;
+    pub fn pthread_self() -> c_ulong;
+    pub fn pthread_getattr_np(thread: c_ulong, attr: *mut Room) -> c_int;
+    pub fn pthread_attr_getstack(attr: *const Room, at: *mut usize, len: *mut usize) -> c_int;
+    pub fn pthread_attr_destroy(attr: *mut Room) -> c_int;
+    pub fn poll(files: *mut Poll, count: c_ulong, milliseconds: c_int) -> c_int;
+    pub fn fork() -> c_int;
+    pub fn waitpid(process: c_int, status: *mut c_int, options: c_int) -> c_int;
+    pub fn kill(process: c_int, signal: c_int) -> c_int;
+    pub fn _exit(code: c_int) -> !;
+    pub fn dup2(from: c_int, to: c_int) -> c_int;
+    pub fn fflush(stream: *mut c_void) -> c_int;
+    pub fn setvbuf(stream: *mut c_void, buffer: *mut c_char, mode: c_int, len: usize) -> c_int;
+    pub fn setsockopt(file: c_int, level: c_int, name: c_int, value: *const c_void, len: u32) -> c_int;
+    pub static stdout: *mut c_void;
+
+    pub fn __libc_malloc(len: usize) -> *mut c_void;
+    pub fn __libc_calloc(count: usize, len: usize) -> *mut c_void;
+    pub fn __libc_realloc(old: *mut c_void, len: usize) -> *mut c_void;
+    pub fn __libc_memalign(align: usize, len: usize) -> *mut c_void;
+    pub fn __libc_free(old: *mut c_void);
+}
+
+/// The function of that name in the libraries behind this one. `known` keeps where it is.
+pub fn real(known: &AtomicUsize, name: &str) -> usize {
+    let mut at = known.load(Ordering::Relaxed);
+    if at == 0 {
+        assert!(name.ends_with('\0'));
+        at = unsafe { dlsym(NEXT, name.as_ptr().cast()) } as usize;
+        if at == 0 {
+            eprintln!("braid: the program calls {}, and no library has it", name.trim_end_matches('\0'));
+            unsafe { _exit(127) };
+        }
+        known.store(at, Ordering::Relaxed);
+    }
+    at
+}
+
+/// The same with its type: real!(name: fn(arguments) -> result).
+#[macro_export]
+macro_rules! real {
+    ($name:ident: fn($($of:ty),*) $(-> $back:ty)?) => {{
+        static KNOWN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let at = $crate::sys::real(&KNOWN, concat!(stringify!($name), "\0"));
+        std::mem::transmute::<usize, unsafe extern "C" fn($($of),*) $(-> $back)?>(at)
+    }};
+}
+
+/// The file that the code at this address is from, and the function if it has a name there.
+pub fn symbol(at: usize) -> (String, Option<String>) {
+    let mut it = Symbol { file: std::ptr::null(), base: std::ptr::null_mut(), name: std::ptr::null(), at: std::ptr::null_mut() };
+    if unsafe { dladdr(at as *const c_void, &mut it) } == 0 {
+        return (String::new(), None);
+    }
+    let text = |at: *const c_char| (!at.is_null()).then(|| unsafe { CStr::from_ptr(at) }.to_string_lossy().into_owned());
+    (text(it.file).unwrap_or_default(), text(it.name))
+}

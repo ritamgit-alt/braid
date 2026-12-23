@@ -1,0 +1,14 @@
+#!/bin/sh
+# braid COPIES PROGRAM [ARGUMENTS...]
+#
+# Runs an OpenMP program that GCC compiled, and splits its long parallel loops into that many virtax machines.
+# With BRAID_LOG=1 it says what it does.
+set -e
+[ $# -ge 2 ] || { sed -n 's/^# \{0,1\}//; 2,5p' "$0" >&2; exit 2; }
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+library=${BRAID_OMP:-$here/target/release/libbraid_omp.so}
+[ -f "$library" ] || { echo "braid: there is no $library. Run: cargo build --release --offline" >&2; exit 1; }
+BRAID_TEAM=$1
+export BRAID_TEAM
+shift
+LD_PRELOAD=$library${LD_PRELOAD:+:$LD_PRELOAD} exec "$@"
