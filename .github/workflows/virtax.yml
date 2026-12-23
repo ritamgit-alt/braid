@@ -1,7 +1,7 @@
 name: virtax
 on:
   push:
-    paths: [infra/*, '!infra/cloud', '!infra/join', '!infra/link', '!infra/pool', '!infra/test-speed', '!infra/test-mixed', '!infra/timeline', src/**, tests/**, python/braid/**, braidd/**, .github/workflows/virtax.yml]
+    paths: [infra/*, '!infra/cloud', '!infra/join', '!infra/link', '!infra/pool', '!infra/test-speed', '!infra/test-mixed', '!infra/timeline', src/**, python/braid/**, braidd/**]
 permissions:
   contents: read
 jobs:
