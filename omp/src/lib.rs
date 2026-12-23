@@ -30,6 +30,6 @@ extern "C" fn begin() {
 
 /// Whether the code at this address is of this library or of an OpenMP library.
 fn is_known(at: usize) -> bool {
-    let (file, own) = (sys::symbol(at).0, sys::symbol(is_known as usize).0);
+    let (file, own) = (sys::symbol(at).0, sys::symbol(is_known as *const () as usize).0);
     file == own || file.contains("libgomp")
 }

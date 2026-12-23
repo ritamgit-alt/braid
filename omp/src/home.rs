@@ -112,7 +112,7 @@ impl Home {
     }
 
     /// What says now and then that the program still wants the fork.
-    pub fn sign_of_life(&self) -> Option<Box<dyn Fn() + Send>> {
+    pub fn sign_of_life(&self) -> Option<crate::hub::Here> {
         let Home::Machines(it) = self else { return None };
         let (id, service) = (it.id.clone(), it.service);
         Some(Box::new(move || drop(ask(service, &format!("ended {id}\n"), Duration::from_millis(500)))))

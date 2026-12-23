@@ -14,7 +14,7 @@ for source in "$@"; do
     line=$(head -1 "$source") && wanted=${line#// } && wanted=${wanted%%:*}
     "$out/$name" > "$out/plain" 2> "$out/plain.err"
     start=$(date +%s%N)
-    timeout 60 ./braid "$copies" "$out/$name" > "$out/split" 2> "$out/said"
+    timeout 25 ./braid "$copies" "$out/$name" > "$out/split" 2> "$out/said"
     code=$? took=$((($(date +%s%N) - start) / 1000000))
     good=yes
     [ $code = 0 ] || good="it ended with $code"

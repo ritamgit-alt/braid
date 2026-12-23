@@ -114,7 +114,7 @@ fn objects() -> (Vec<Span>, Vec<Span>) {
         let (it, found) = unsafe { (&*it, &mut *found.cast::<Found>()) };
         let name = if it.name.is_null() { String::new() } else { unsafe { CStr::from_ptr(it.name) }.to_string_lossy().into() };
         let parts = unsafe { slice::from_raw_parts(it.parts, it.count.into()) };
-        let here = each as usize;
+        let here = each as *const () as usize;
         let spans = |part: &Part| {
             let at = it.base + part.at as usize;
             (at & !(PAGE - 1), (at + part.len as usize + PAGE - 1) & !(PAGE - 1))
@@ -166,7 +166,23 @@ impl World {
     /// just below it. Only this thread may run.
     pub fn settle(&mut self, caller: usize) -> Result<(), String> {
         self.look(caller)?;
-        self.fix()
+        self.fix()?;
+        self.renew()
+    }
+
+    /// From now on this copy has a base of its own. Copies that are processes share the file.
+    pub fn part(&mut self) -> Result<(), String> {
+        let flags = PRIVATE | FIXED | NORESERVE;
+        let base = unsafe { mmap(self.base.cast(), LEN, READ_WRITE, flags, self.file.as_raw_fd(), 0) };
+        if base == self.base.cast() { Ok(()) } else { Err(system("no base of its own")) }
+    }
+
+    /// Makes the memory as it is now the base of this copy, once more. What was written still counts as written,
+    /// but it is the same as the base, so only what changes from here on is found.
+    pub fn fix_again(&mut self) -> Result<(), String> {
+        let written = self.written()?;
+        self.keep(&written);
+        Ok(())
     }
 
     /// Finds the pieces. The kernel knows best what the program has mapped by now.
@@ -257,24 +273,27 @@ impl World {
         if done as usize == to { Ok(()) } else { Err(system("memory can't be mapped")) }
     }
 
-    /// Makes the memory as it is now the base, without looking for new pieces.
-    pub fn fix(&mut self) -> Result<(), String> {
-        for page in self.written()? {
-            let at = page * PAGE;
-            if at >= STACK {
-                unsafe { copy_page(self.mine(at), self.base as usize + at) };
-            }
+    /// Copies these pages to the base, and the stack.
+    fn keep(&mut self, written: &[usize]) {
+        for at in written.iter().map(|page| page * PAGE).filter(|at| *at >= STACK) {
+            unsafe { copy_page(self.mine(at), self.base as usize + at) };
         }
         let (from, to) = self.stack;
         unsafe { ptr::copy_nonoverlapping(from as *const u8, self.base, to - from) };
+    }
+
+    /// Makes the memory as it is now the base.
+    fn fix(&mut self) -> Result<(), String> {
+        let written = self.written()?;
+        self.keep(&written);
         self.layout = Layout::default();
         let mut add = |at: usize, len: usize| {
             let good = self.layout.add(Region { at: at as u64, len: len as u64, grain: 1, rule: Rule::One });
             assert!(good, "the pieces of the memory overlap");
         };
-        add(0, to - from);
+        add(0, self.stack.1 - self.stack.0);
         self.views.iter().for_each(|view| add(view.at, view.len));
-        self.renew()
+        Ok(())
     }
 
     /// Gives up what was written since the base was taken.

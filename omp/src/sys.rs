@@ -130,5 +130,36 @@ pub fn symbol(at: usize) -> (String, Option<String>) {
         return (String::new(), None);
     }
     let text = |at: *const c_char| (!at.is_null()).then(|| unsafe { CStr::from_ptr(at) }.to_string_lossy().into_owned());
-    (text(it.file).unwrap_or_default(), text(it.name))
+    let file = text(it.file).unwrap_or_default();
+    let name = text(it.name).or_else(|| look_up(&file, at.wrapping_sub(it.base as usize), at));
+    (file, name)
+}
+
+/// The loader knows only what a program offers to its libraries. Its file has the other names, if they were not
+/// taken out.
+fn look_up(file: &str, offset: usize, at: usize) -> Option<String> {
+    let bytes = std::fs::read(file).or_else(|_| std::fs::read("/proc/self/exe")).ok()?;
+    let number = |at: usize, len: usize| {
+        let mut wide = [0; 8];
+        wide[..len].copy_from_slice(bytes.get(at..at + len)?);
+        Some(u64::from_le_bytes(wide) as usize)
+    };
+    if bytes.get(..5)? != b"\x7fELF\x02" {
+        return None;
+    }
+    // A program that is always loaded at one place has whole addresses in its file.
+    const ALWAYS_THERE: usize = 2;
+    let at = if number(16, 2)? == ALWAYS_THERE { at } else { offset };
+    let (sections, size, count) = (number(40, 8)?, number(58, 2)?, number(60, 2)?);
+    let place = |section: usize| Some((number(sections + section * size + 24, 8)?, number(sections + section * size + 32, 8)?));
+    const SYMBOLS: usize = 2;
+    let table = (0..count).find(|section| number(sections + section * size + 4, 4) == Some(SYMBOLS))?;
+    let ((from, len), (names, _)) = (place(table)?, place(number(sections + table * size + 40, 4)?)?);
+    let found = (from..from + len).step_by(24).find(|entry| {
+        let (start, len) = (number(entry + 8, 8).unwrap_or(0), number(entry + 16, 8).unwrap_or(0));
+        (start..start + len).contains(&at)
+    })?;
+    let name = bytes.get(names + number(found, 4)?..)?;
+    let end = name.iter().position(|byte| *byte == 0)?;
+    Some(String::from_utf8_lossy(&name[..end]).into_owned())
 }

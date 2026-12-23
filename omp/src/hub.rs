@@ -76,7 +76,8 @@ impl Board {
     /// The next piece for this one. The pieces get smaller towards the end, so that all are done at about the
     /// same time.
     pub fn take(&mut self, number: u32) -> Option<Piece> {
-        let piece = if let (true, Some((start, end))) = (number > 0, self.back.pop()) {
+        let back = if number > 0 { self.back.pop() } else { None };
+        let piece = if let Some((start, end)) = back {
             let stop = end.min(start + self.least.max((end - start) / 2));
             if stop < end {
                 self.back.push((stop, end));
@@ -115,8 +116,11 @@ impl Board {
     }
 }
 
+/// Says that the program still wants its fork.
+pub type Here = Box<dyn Fn() + Send>;
+
 enum Order {
-    Open(TcpListener, Option<Box<dyn Fn() + Send>>),
+    Open(TcpListener, Option<Here>),
     Close,
 }
 
@@ -161,7 +165,7 @@ impl Hub {
     }
 
     /// From now on the copies are heard, and `here` is called now and then.
-    pub fn open(&self, board: Board, listener: TcpListener, here: Option<Box<dyn Fn() + Send>>) {
+    pub fn open(&self, board: Board, listener: TcpListener, here: Option<Here>) {
         *self.board() = board;
         self.tell(Order::Open(listener, here));
     }
@@ -186,7 +190,7 @@ fn serve(woken: UnixStream) {
             None => std::thread::yield_now(),
         }
     };
-    let (mut listener, mut here): (Option<TcpListener>, Option<Box<dyn Fn() + Send>>) = (None, None);
+    let (mut listener, mut here): (Option<TcpListener>, Option<Here>) = (None, None);
     let mut links: Vec<Link> = Vec::new();
     let mut queue: VecDeque<u32> = VecDeque::new();
     let minute = Duration::from_secs(60);
@@ -337,9 +341,9 @@ impl Link {
                 queue.push_back(number);
             }
             DONE => {
-                let mut parts = parts(rest)?;
+                let parts = parts(rest)?;
                 let end = parts.get(1)?.to_vec();
-                let done = Done::read(&mut parts, number)?;
+                let done = Done::read(&parts, number)?;
                 if board.turn == Some(number) {
                     board.turn = None;
                     if done.patches[1].changed() > 0 {
@@ -383,8 +387,8 @@ fn parts(mut rest: &[u8]) -> Option<Vec<&[u8]>> {
 }
 
 impl Done {
-    fn read(parts: &mut Vec<&[u8]>, number: u32) -> Option<Done> {
-        let [changed, end, start, heap, freed, said, wrong] = parts[..] else { return None };
+    fn read(parts: &[&[u8]], number: u32) -> Option<Done> {
+        let [changed, end, start, heap, freed, said, wrong] = *parts else { return None };
         let patch = |bytes| Patch::decode(bytes).filter(|patch| patch.copy == number);
         let numbers = |bytes: &[u8]| -> Vec<usize> {
             bytes.chunks_exact(8).map(|it| u64::from_le_bytes(it.try_into().unwrap()) as usize).collect()

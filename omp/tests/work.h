@@ -16,6 +16,6 @@ static double work(long i) {
 }
 
 static unsigned long mix(unsigned long hash, const void *at, size_t len) {
-    for (const unsigned char *p = at, *end = p + len; p < end; p++) hash = (hash ^ *p) * 1099511628211u;
+    for (const unsigned char *p = (const unsigned char *)at, *end = p + len; p < end; p++) hash = (hash ^ *p) * 1099511628211u;
     return hash;
 }

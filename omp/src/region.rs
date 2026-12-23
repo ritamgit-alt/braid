@@ -405,7 +405,7 @@ impl State {
                     }
                     world.apply(&patch);
                 }
-                world.fix()?;
+                world.fix_again()?;
             }
             _ => {
                 self.look()?;
@@ -511,6 +511,7 @@ unsafe fn be_a_copy(body: Body, data: *mut c_void, mut home: Home, who: Who, por
     let said = listen_to_myself().unwrap_or_else(|why| quit(why));
     let rope = Rope::new(&host, port, token, number, life);
     let rope = rope.unwrap_or_else(|error| quit(format!("it can't reach the program at {host}: {error}")));
+    state().world.as_mut().unwrap().part().unwrap_or_else(|why| quit(why));
     let from = TEAM[number as usize].with(|blocks| {
         blocks.renew();
         blocks.used
