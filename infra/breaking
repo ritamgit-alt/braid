@@ -3,7 +3,8 @@
 log=/var/lib/virtax/services/host/braid/log
 
 in_it() { vx machine exec --no-terminal "$machine" --env BRAID_COPIES=machines --env PYTHONPATH=/braid/python -- "$@"; }
-now() { date +%s%3N; }
+# In ms since the server started, as the time of day can be set back while this runs.
+now() { awk '{printf "%d", 1000 * $1}' /proc/uptime; }
 # Until COMMAND says yes, at most so many seconds.
 within() {
     local until=$(($(now) + $1 * 1000)); shift

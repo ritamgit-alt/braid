@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 copies=4
 read -ra all <<< "$WORKERS"
 . infra/breaking
-trap 'for at in $WORKERS; do echo "== the service on $at said"; WORKERS=$at infra/on-workers sudo tail -n 60 $log; done' EXIT
+trap 'for at in $WORKERS; do echo "== the service on $at said"; WORKERS=$at infra/on-workers sudo tail -n 60 $log || true; done' EXIT
 refused() { said "can't run on .* cannot be built on this worker"; }
 
 net=$(vx network create --name fork --json | jq -r .id)
@@ -43,7 +43,7 @@ done
 
 # For so many seconds nothing goes in or out of the network that links these servers.
 cut_off() {
-    ssh -n -o BatchMode=yes "$1" "sudo nohup sh -c '
+    ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$1" "sudo nohup sh -c '
         iptables -I INPUT -p udp --dport 51820 -j DROP; iptables -I OUTPUT -p udp --sport 51820 -j DROP
         sleep $2
         iptables -D INPUT -p udp --dport 51820 -j DROP; iptables -D OUTPUT -p udp --sport 51820 -j DROP

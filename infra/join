@@ -25,7 +25,8 @@ say)
     region=$(curl -fsS -m 5 -H Metadata:true 'http://169.254.169.254/metadata/instance/compute/location?api-version=2021-02-01&format=text' || echo unknown)
     region=${region,,}
     mapfile -t seen < <(infra/link seen $port)
-    [ "${seen[0]}" = "${seen[1]:-}" ] || echo "the port changes with whom it sends to: ${seen[*]}" >&2
+    # Then the others can't send to it, so it is not picked.
+    [ "${seen[0]}" = "${seen[1]:-}" ] || region=closed
     # The name alone is not enough: some servers hide features that others with the same processor show.
     cpu=$(lscpu | sed -n 's/^Model name: *//p' | head -1 | tr -s ' ' _)
     can=$(grep -m1 '^flags' /proc/cpuinfo | cut -d: -f2 | tr -s ' ' '\n' | sort | md5sum | cut -c1-8)
@@ -37,9 +38,10 @@ meet)
     # The features that most servers have first, then the processor, then the region.
     mapfile -t all < <(awk '{line[NR] = $0; split($2, it, ":"); can[NR] = it[2]; cpu[NR] = $2; both[NR] = $1 " " $2
             n[it[2]]++; k[$2]++; m[$1 " " $2]++}
-        END {for (i in line) print n[can[i]], can[i], k[cpu[i]], cpu[i], m[both[i]], line[i]}' said-*/here |
+        END {for (i in line) print n[can[i]], can[i], k[cpu[i]], cpu[i], m[both[i]], line[i]}' <(cat said-*/here | grep -v '^closed ') |
         sort -k1,1nr -k2,2 -k3,3nr -k4,4 -k5,5nr -k6 | cut -d' ' -f6-)
     printf '%s\n' "${all[@]}" | cut -d' ' -f1,2
+    [ ${#all[@]} -ge "$need" ] || { echo "only ${#all[@]} of these servers can be reached: start again" >&2; exit 1; }
     alike=$((need - 1))
     if [ -n "${MIXED:-}" ]; then
         alike=$((need - 2))
@@ -87,8 +89,9 @@ meet)
     done
     for i in "${!all[@]}"; do
         [ "$i" != "$me" ] || continue
-        for _ in $(seq 60); do ping -qc1 -W1 "$net.$((10 + i))" > /dev/null && break; done
-        echo "$net.$((10 + i)): $(ping -qc5 -i0.2 "$net.$((10 + i))" | tail -1)"
+        for _ in $(seq 30); do ping -qc1 -W1 "$net.$((10 + i))" > /dev/null && break; done
+        rtt=$(ping -qc5 -i0.2 "$net.$((10 + i))") || { echo "there is no link to $net.$((10 + i)): start again" >&2; exit 1; }
+        echo "$net.$((10 + i)): $(tail -1 <<< "$rtt")"
     done
     if [ "$me" = 0 ]; then role=control; else role=worker; fi
     printf '%s\n' "role=$role" "at=$net.$((10 + me))" "workers=${workers[*]}" | tee -a "$tell"

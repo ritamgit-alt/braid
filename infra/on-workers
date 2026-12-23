@@ -3,5 +3,5 @@
 set -euo pipefail
 [ -n "${WORKERS:-}" ] || exec "$@"
 for at in $WORKERS; do
-    ssh -n -o BatchMode=yes -o StrictHostKeyChecking=accept-new "$at" "$(printf '%q ' "$@")"
+    ssh -n -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new "$at" "$(printf '%q ' "$@")"
 done
