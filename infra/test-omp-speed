@@ -1,0 +1,23 @@
+#!/bin/bash
+# Times OpenMP programs as their authors wrote them: with a thread on each processor of one worker, which is all that
+# OpenMP can do, and split into machines on all WORKERS. The programs come from omp/get-programs, in BUILT.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+built=${BUILT:-built} rounds=${ROUNDS:-3}
+read -ra all <<< "$WORKERS"
+threads=$(ssh -n -o BatchMode=yes "${all[0]}" nproc)
+copies=$((${#all[@]} * threads))
+
+id() { jq -r .id; }
+net=$(vx network create --name omp --json | id)
+boot=$(vx disk from-image docker.io/library/debian:12-slim --name omp-boot --json | id)
+vx disk wait "$boot"
+machine=$(vx machine create "$boot" --name program --cpus "$threads" --memory 1G --net "eth0=$net" --wait --json \
+    -- sleep infinity | id)
+in_it() { vx machine exec --no-terminal "$machine" --env BRAID_COPIES=machines "$@"; }
+trap 'echo "== the service said"; infra/on-workers sudo tail -n 60 /var/lib/virtax/services/host/braid/log' ERR
+tar -cz omp/time omp/braid omp/target/release/libbraid_omp.so -C "$built/.." "$(basename "$built")" |
+    vx machine exec --no-terminal --input "$machine" -- sh -c 'mkdir /braid && tar -xz -C /braid'
+in_it -- sh -c 'apt-get -qq update && apt-get -qq install -y libgomp1 libstdc++6 python3-minimal > /dev/null'
+echo "$copies copies on ${#all[@]} workers of $threads processors each"
+in_it -- /braid/omp/time /braid/built/programs "$copies" "$rounds"

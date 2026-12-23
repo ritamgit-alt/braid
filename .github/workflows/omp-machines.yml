@@ -25,6 +25,8 @@ jobs:
             BUILT=/braid/built/tests ONLY_BUILD=1 omp/test && omp/get-programs built/programs' &
           (cd braidd && cargo build --release --target x86_64-unknown-linux-gnu)
           wait
+          # Its 1.5 GB are missing for virtax's pool otherwise.
+          docker image rm rust:1.71-bookworm > /dev/null
           ls omp/target/release/libbraid_omp.so built/programs/smallpt built/programs/XSBench built/tests/places
       - run: POOL=64GiB FILLED=10GiB infra/up-braid
       - run: |
