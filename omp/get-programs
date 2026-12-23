@@ -1,0 +1,27 @@
+#!/bin/bash
+# get-programs FOLDER: gets known OpenMP programs from their authors, and compiles them as they are.
+#
+# smallpt   a path tracer in 99 lines of C++, by Kevin Beason
+# XSBench   the part of a Monte Carlo neutron transport code that takes most of its time, by Argonne National
+#           Laboratory: random look-ups in a table of 240 MB
+# RSBench   the same in another way, with little memory and much arithmetic
+set -euo pipefail
+mkdir -p "$1" && cd "$1"
+
+if [ ! -x smallpt ]; then
+    curl -sSfL --retry 3 --max-time 30 https://www.kevinbeason.com/smallpt/smallpt.txt -o smallpt.cpp
+    echo "43fcaca577824073f2ab384c0aa0fda5acdd57b6dee5041bdaa1d99a37f69fa1  smallpt.cpp" | sha256sum -c --quiet
+    # It is from before 2011, and compilers have become stricter since.
+    g++ -O3 -std=c++98 -fopenmp smallpt.cpp -o smallpt
+fi
+get() {
+    [ -x "$1" ] && return
+    mkdir -p "$1-source"
+    curl -sSfL --retry 3 --max-time 30 "https://codeload.github.com/ANL-CESAR/$1/tar.gz/$2" |
+        tar -xz --strip-components=1 -C "$1-source"
+    make -s -C "$1-source/openmp-threading" "CC=${3:-gcc}" > /dev/null
+    cp "$1-source/openmp-threading/${4:-$1}" "$1"
+}
+get XSBench ba08e5221af6106252b866e50ea123c69d31a4e2
+get RSBench 34b644787ea9af4fb188e1253da72e09bbed9989 gcc rsbench
+ls -l smallpt XSBench RSBench

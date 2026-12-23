@@ -148,41 +148,13 @@ fn without(span: Span, others: &[Span]) -> Vec<Span> {
     left
 }
 
-/// Whether the program or a library of its own has atomic instructions: a compiler puts them right where threads
-/// change one number together, so nothing else tells.
-pub fn has_atomics() -> bool {
+/// How large the numbers are that the program or a library of its own changes atomically. 1 if it has none.
+pub fn largest_atomic() -> u64 {
     let own = objects().1;
     let maps = maps().unwrap_or_default().into_iter().filter(|it| it.runs);
     let code = |it: Mapped| own.iter().any(|span| span.0 < it.span.1 && it.span.0 < span.1).then_some(it.span);
-    maps.filter_map(code).any(|(from, to)| {
-        any_atomic(unsafe { slice::from_raw_parts(from as *const u8, to - from) })
-    })
-}
-
-/// Looks for x86's `lock` in front of an instruction that can have it, and that changes memory.
-fn any_atomic(code: &[u8]) -> bool {
-    const LOCK: u8 = 0xf0;
-    code.windows(6).any(|at| {
-        if at[0] != LOCK {
-            return false;
-        }
-        let mut rest = &at[1..];
-        // The size of the number and the high registers come first.
-        if rest[0] == 0x66 {
-            rest = &rest[1..];
-        }
-        if rest[0] & 0xf0 == 0x40 {
-            rest = &rest[1..];
-        }
-        let rest = match rest {
-            [0x0f, 0xab | 0xb0 | 0xb1 | 0xb3 | 0xba | 0xbb | 0xc0 | 0xc1 | 0xc7, rest @ ..] => rest,
-            [0x80 | 0x81 | 0x83 | 0x86 | 0x87 | 0xf6 | 0xf7 | 0xfe | 0xff, rest @ ..] => rest,
-            [first, rest @ ..] if *first < 0x38 && first & 7 < 2 => rest,
-            _ => return false,
-        };
-        const REGISTER: u8 = 3;
-        rest[0] >> 6 != REGISTER
-    })
+    let code = maps.filter_map(code).map(|(from, to)| unsafe { slice::from_raw_parts(from as *const u8, to - from) });
+    code.map(crate::x86::largest_atomic).max().unwrap_or(1)
 }
 
 impl World {
@@ -428,17 +400,6 @@ impl World {
             _ => format!("memory at {mine:#x}"),
         }
     }
-}
-
-#[test]
-fn atomics_are_found() {
-    let lock_cmpxchg = [0x90, 0xf0, 0x48, 0x0f, 0xb1, 0x14, 0x25, 0, 0];
-    let lock_add = [0xf0, 0x01, 0x07, 0x90, 0x90, 0x90];
-    let lock_inc_word = [0xf0, 0x66, 0x41, 0xff, 0x00, 0x90, 0x90];
-    assert!(any_atomic(&lock_cmpxchg) && any_atomic(&lock_add) && any_atomic(&lock_inc_word));
-    // The same bytes as part of a number, and with a register, which can't be.
-    assert!(!any_atomic(&[0xb8, 0xf0, 0x12, 0x34, 0x56, 0x90, 0x90, 0x90]));
-    assert!(!any_atomic(&[0xf0, 0x01, 0xc0, 0x90, 0x90, 0x90, 0x90]));
 }
 
 unsafe fn copy_page(from: usize, to: usize) {

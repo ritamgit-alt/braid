@@ -1,0 +1,35 @@
+# Splits OpenMP programs into virtax machines, all on this one server. For the speed see `omp-cluster`.
+name: omp-machines
+on:
+  push:
+    paths: [infra/test-omp, .github/workflows/omp-machines.yml]
+permissions:
+  contents: read
+jobs:
+  split:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            braidd/target
+          key: fork-static-${{ hashFiles('braidd/Cargo.lock') }}
+      - name: Make room, and build all for an older Linux
+        run: |
+          .github/make-room &
+          docker run --rm -u "$(id -u)" -e HOME=/tmp -v "$PWD:/braid" -w /braid rust:1.71-bookworm sh -c '
+            (cd omp && cargo build --release --offline) &&
+            BUILT=/braid/built/tests ONLY_BUILD=1 omp/test && omp/get-programs built/programs' &
+          (cd braidd && cargo build --release --target x86_64-unknown-linux-gnu)
+          wait
+          ls omp/target/release/libbraid_omp.so built/programs/smallpt built/programs/XSBench built/tests/places
+      - run: POOL=64GiB FILLED=10GiB infra/up-braid
+      - run: |
+          . ~/virtax/env
+          echo "::add-mask::$VIRTAX_API_KEY"
+          infra/test-omp
+      - if: failure()
+        run: sudo journalctl -u 'virtax-*' -n 80 --no-pager

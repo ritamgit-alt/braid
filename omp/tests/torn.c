@@ -1,4 +1,4 @@
-// change the global variable total: Copies that add to one number can change different bytes of it. That must be seen.
+// changes the global variable total: Copies that add to one number can change different bytes of it. That must be seen.
 #include "work.h"
 #define N 600
 double total = 1, out[N];

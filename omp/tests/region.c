@@ -1,4 +1,4 @@
-// split: A region with things of its own around the loop: memory for each thread, and numbers without signs.
+// split: Regions with things of their own around the loop: memory for each thread, and numbers without signs.
 #include "work.h"
 #define N 600
 double out[N];
@@ -9,7 +9,7 @@ int main(void) {
     {
         double *mine = malloc(1000 * sizeof *mine);
         for (int k = 0; k < 1000; k++) mine[k] = k;
-        #pragma omp for schedule(dynamic, 4)
+        #pragma omp for schedule(dynamic, 4) nowait
         for (unsigned long i = 0; i < N; i++) {
             mine[i] = work(i);
             out[i] = mine[i] + mine[N + i / 2];

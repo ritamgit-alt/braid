@@ -14,6 +14,7 @@ mod jump;
 mod region;
 mod sys;
 mod world;
+mod x86;
 
 use std::sync::atomic::Ordering;
 

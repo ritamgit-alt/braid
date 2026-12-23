@@ -1,4 +1,4 @@
-// change a local variable: A sum over threads that the compiler shares the loop out to. It is right, but not faster.
+// changes a local variable: A sum over threads that the compiler shares the loop out to. It is right, but not faster.
 #include "work.h"
 #define N 600
 

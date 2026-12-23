@@ -1,0 +1,33 @@
+#!/bin/bash
+# Runs OpenMP programs, compiled in BUILT as they are, in a virtax machine, and splits them into COPIES machines.
+# Everything has to come out the same as in the one machine, and nothing may be left behind.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+built=${BUILT:-built} copies=${COPIES:-4}
+
+id() { jq -r .id; }
+net=$(vx network create --name omp --json | id)
+boot=$(vx disk from-image docker.io/library/debian:12-slim --name omp-boot --json | id)
+vx disk wait "$boot"
+machine=$(vx machine create "$boot" --name program --cpus 1 --memory 1G --net "eth0=$net" --wait --json -- sleep infinity | id)
+in_it() { vx machine exec --no-terminal "$machine" --env BRAID_COPIES=machines --env "COPIES=$copies" "$@"; }
+trap 'echo "== the service said"; infra/on-workers sudo tail -n 60 /var/lib/virtax/services/host/braid/log' ERR
+
+tar -cz omp/test omp/tests omp/braid omp/test-programs omp/target/release/libbraid_omp.so -C "$built/.." "$(basename "$built")" |
+    vx machine exec --no-terminal --input "$machine" -- sh -c 'mkdir /braid && tar -xz -C /braid'
+in_it -- sh -c 'apt-get -qq update && apt-get -qq install -y libgomp1 libstdc++6 > /dev/null'
+
+echo "== the test programs"
+in_it --env BUILT=/braid/built/tests -- /braid/omp/test
+echo "== known programs"
+in_it --env BRAID_LEAST=2 -- /braid/omp/test-programs /braid/built/programs
+
+echo "== left behind"
+for _ in $(seq 60); do
+    left=$( (vx machine list --json | jq -r '.machines[] | "machine \(.name)"'
+        vx point list --json | jq -r '.points[] | "point \(.name)"') | sort)
+    [ "$left" = 'machine program' ] && break
+    sleep 1
+done
+echo "$left"
+[ "$left" = 'machine program' ]

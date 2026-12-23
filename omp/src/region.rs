@@ -14,7 +14,7 @@ use crate::home::{Home, Who};
 use crate::hub::{hub, Board, Done, Piece, Rope};
 use crate::jump::{call, leave, Body};
 use crate::sys;
-use crate::world::{has_atomics, World};
+use crate::world::{largest_atomic, World};
 use braid::Patch;
 use std::cell::UnsafeCell;
 use std::collections::HashMap;
@@ -22,8 +22,6 @@ use std::ffi::{c_int, c_void};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::TcpListener;
-#[cfg(test)]
-use std::ops::Range;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
@@ -86,10 +84,12 @@ impl Loop {
 }
 
 /// What is known of a region from before, by the address of its code.
-#[derive(Default, Clone, Copy)]
+#[derive(Default)]
 struct Known {
-    /// It can't be split.
-    never: bool,
+    /// Why it can't be split.
+    never: Option<String>,
+    /// Whether that was said.
+    said: bool,
     /// It was over so soon that it isn't worth a try.
     quick: bool,
 }
@@ -233,21 +233,28 @@ fn try_it(body: Body) -> bool {
     if unsafe { crate::real!(omp_in_parallel: fn() -> c_int)() } != 0 {
         return false;
     }
-    let known = state().known.get(&(body as usize)).copied().unwrap_or_default();
-    !known.never && !known.quick
+    state().known.get(&(body as usize)).map_or(true, |known| known.never.is_none() && !known.quick)
 }
 
-fn never(body: Body, why: &str) {
-    say(&format!("{} runs in one machine: {why}", name(body)));
-    state().known.entry(body as usize).or_default().never = true;
+/// Remembers that a region can't be split.
+fn never(body: Body, why: String) {
+    state().known.entry(body as usize).or_default().never = Some(why);
 }
 
-/// Leaves it to the real library, and sees if it takes long enough to try it next time.
+/// Leaves it to the real library, and sees if it takes long enough to try it next time. If it does and can't be
+/// split, it is time to say why.
 fn leave_it(body: Body, real: impl FnOnce()) {
     let start = Instant::now();
     real();
     if COPIES.load(Relaxed) > 0 && is_real() && unsafe { sys::pthread_self() } as usize == heap::MAIN.load(Relaxed) {
-        state().known.entry(body as usize).or_default().quick = start.elapsed() < least();
+        let known = state().known.entry(body as usize).or_default();
+        // With a thread on each processor. If they were fewer it was less, and the next try finds out.
+        let processors = unsafe { crate::real!(omp_get_num_procs: fn() -> c_int)() };
+        known.quick = least() > start.elapsed() * processors.max(1) as u32;
+        if let (false, false, Some(why)) = (known.quick, known.said, &known.never) {
+            say(&format!("{} runs in one machine: {why}", name(body)));
+            known.said = true;
+        }
     }
 }
 
@@ -275,8 +282,8 @@ pub unsafe fn parallel_loop(
         return;
     }
     if !state.why.is_empty() {
-        never(body, &state.why.clone());
-        return real(rest);
+        never(body, state.why.clone());
+        return leave_it(body, || real(rest));
     }
     let left = took.mul_f64(rest.count as f64 / state.at as f64);
     if left < least() {
@@ -285,7 +292,7 @@ pub unsafe fn parallel_loop(
     let copies = COPIES.load(Relaxed).min(threads);
     chat(|| format!("{} would take {:.1} s more alone", name(body), left.as_secs_f64()));
     if copies < 2 || !split(body, data, Rest::Loop { turns: rest, thread: 0, end: 1 }, copies, caller) {
-        real(rest);
+        leave_it(body, || real(rest));
     }
 }
 
@@ -319,7 +326,7 @@ pub unsafe fn parallel(body: Body, data: *mut c_void, asked: u32, caller: usize,
         Err(why) => {
             WHO.store(PROGRAM, Relaxed);
             if let Some(why) = why {
-                never(body, &why);
+                never(body, why);
             }
             true
         }
@@ -447,6 +454,7 @@ pub unsafe fn next() -> Option<Piece> {
     let turns = state.turns?;
     if MODE.load(Relaxed) == ALONE {
         if state.at == turns.count || (state.at > 0 && state.since.elapsed() >= TRY) {
+            state.last = true;
             return None;
         }
         let piece = (state.at, turns.count.min(state.at + turns.chunk));
@@ -489,7 +497,8 @@ unsafe fn stop_or_note(what: &str) {
 
 /// The same for what can't be done in the end either.
 pub unsafe fn never_apart(what: &str) {
-    state().last &= !matches!(state().member, Member::Copy { .. });
+    // Only the program has everyone's changes there.
+    state().last &= matches!(state().member, Member::Program { .. });
     together(what);
 }
 
@@ -511,7 +520,7 @@ unsafe fn split(body: Body, data: *mut c_void, rest: Rest, copies: u32, caller: 
             let (name, took) = (name(body), start.elapsed().as_secs_f64());
             format!("{name} ran in {copies} copies for {took:.1} s, and {changed} bytes came home")
         }),
-        Err(why) => never(body, &why),
+        Err(why) => never(body, why),
     }
     state.why.is_empty()
 }
@@ -614,6 +623,9 @@ unsafe fn share(body: Body, data: *mut c_void, rest: Rest, number: u32) -> bool 
 unsafe fn work(body: Body, data: *mut c_void, mode: u8, number: u32) -> bool {
     let state = state();
     (state.entered, state.safe) = (state.only, true);
+    if mode == ALONE {
+        state.last = false;
+    }
     MODE.store(mode, Relaxed);
     WHO.store(MEMBER + number, Relaxed);
     let good = call(body, data);
@@ -694,7 +706,7 @@ impl State {
             ends.push(end);
             rest.push((done.heap, done.freed, done.said));
         }
-        if let Some(at) = overlap(&changed, &ends, has_atomics) {
+        if let Some(at) = overlap(&changed, &ends, largest_atomic) {
             return Err(format!("more than one copy changes {}", world.name(at)));
         }
         if !ends.iter().all(|end| world.fits(end)) {
@@ -723,11 +735,11 @@ impl State {
 
 /// Where two copies changed what can't be put together: the same byte, or bytes of one number.
 ///
-/// Two copies that add to one number can both be right about bytes that the other one left as they were. Put
-/// together, those would be a number that no thread ever had. If the program has no atomic instructions, its threads
-/// can't work on one number like that, and what is in one word are small things next to each other.
-fn overlap(changed: &[Patch], ends: &[Patch], has_atomics: impl Fn() -> bool) -> Option<u64> {
-    const WORD: u64 = 8;
+/// Two copies that add to one number can both change bytes that the other one left as they were. Put together, those
+/// would be a number that no thread ever had. Threads can work on one number like that only with atomic instructions,
+/// so in a program that has none for numbers of this size, these are small things next to each other.
+fn overlap(changed: &[Patch], ends: &[Patch], largest_atomic: impl Fn() -> u64) -> Option<u64> {
+    const LARGEST: u64 = 16;
     // The turns are one after the other, so among themselves they are as one.
     let turns = ends.iter().map(|end| (usize::MAX, end));
     let all = changed.iter().enumerate().chain(turns);
@@ -735,7 +747,7 @@ fn overlap(changed: &[Patch], ends: &[Patch], has_atomics: impl Fn() -> bool) ->
     let mut all: Vec<_> = all.collect();
     // They are in order already for each copy, of which this one makes use.
     all.sort();
-    let mut careful = None;
+    let mut size = None;
     // The run that goes furthest so far, and the one of another copy that does.
     let (mut far, mut other) = ((0, usize::MAX - 1), (0, usize::MAX - 1));
     for (at, end, who) in all {
@@ -743,8 +755,11 @@ fn overlap(changed: &[Patch], ends: &[Patch], has_atomics: impl Fn() -> bool) ->
         if at < before {
             return Some(at);
         }
-        if before > 0 && at / WORD == (before - 1) / WORD && *careful.get_or_insert_with(&has_atomics) {
-            return Some(at / WORD * WORD);
+        if before > 0 && at / LARGEST == (before - 1) / LARGEST {
+            let size = *size.get_or_insert_with(&largest_atomic);
+            if at / size == (before - 1) / size {
+                return Some(at / size * size);
+            }
         }
         if far.1 == who {
             far.0 = far.0.max(end);
@@ -846,21 +861,25 @@ fn copies_that_change_one_number_are_found() {
     let base = vec![0; PAGE];
     let mut layout = braid::Layout::default();
     assert!(layout.add(braid::Region { at: 0, len: PAGE as u64, grain: 1, rule: braid::Rule::One }));
-    let patch = |copy: u32, changes: &[Range<usize>]| {
+    let patch = |copy: u32, changes: &[(usize, usize)]| {
         let mut mine = base.clone();
-        changes.iter().for_each(|change| mine[change.clone()].fill(1));
+        changes.iter().for_each(|(from, to)| mine[*from..*to].fill(1));
         Patch::new(copy, &layout, &base, &mine, &[0])
     };
-    let overlap = |changed: &[Patch], ends: &[Patch], careful| overlap(changed, ends, || careful);
-    let (left, right) = (patch(0, &[0..4, 100..108]), patch(1, &[4..8, 108..112]));
-    assert_eq!(overlap(&[left.clone(), right.clone()], &[], false), None);
-    assert_eq!(overlap(&[left.clone(), right.clone()], &[], true), Some(0));
-    assert_eq!(overlap(&[right.clone(), patch(2, &[8..16, 120..121])], &[], true), None);
+    let overlap = |changed: &[&Patch], ends: &[&Patch], size| {
+        let all = |patches: &[&Patch]| patches.iter().map(|it| (*it).clone()).collect::<Vec<_>>();
+        overlap(&all(changed), &all(ends), || size)
+    };
+    let (left, right) = (patch(0, &[(0, 4), (100, 108)]), patch(1, &[(4, 8), (108, 112)]));
+    assert_eq!(overlap(&[&left, &right], &[], 1), None);
+    assert_eq!(overlap(&[&left, &right], &[], 4), None);
+    assert_eq!(overlap(&[&left, &right], &[], 8), Some(0));
+    assert_eq!(overlap(&[&right, &patch(2, &[(8, 16), (120, 121)])], &[], 8), None);
     // One copy's long run is over many of another one's, and a third one comes in between.
-    let (long, short) = (patch(0, &[0..1000]), patch(1, &[2000..2008]));
-    assert_eq!(overlap(&[long.clone(), short.clone(), patch(2, &[992..993])], &[], false), Some(992));
-    assert_eq!(overlap(&[long.clone(), short, patch(2, &[1000..1001])], &[], true), None);
+    let (long, short) = (patch(0, &[(0, 1000)]), patch(1, &[(2000, 2008)]));
+    assert_eq!(overlap(&[&long, &short, &patch(2, &[(992, 993)])], &[], 1), Some(992));
+    assert_eq!(overlap(&[&long, &short, &patch(2, &[(1000, 1001)])], &[], 8), None);
     // Turns see each other's changes, but none sees what another copy did in its loop.
-    assert_eq!(overlap(&[long.clone()], &[right.clone(), right], false), Some(4));
-    assert_eq!(overlap(&[long], &[patch(1, &[1000..1008]), patch(2, &[1000..1004])], true), None);
+    assert_eq!(overlap(&[&long], &[&right, &right], 1), Some(4));
+    assert_eq!(overlap(&[&long], &[&patch(1, &[(1000, 1008)]), &patch(2, &[(1000, 1004)])], 8), None);
 }
