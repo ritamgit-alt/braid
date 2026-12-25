@@ -112,6 +112,10 @@ struct Known {
 
 impl Known {
     fn learn(&mut self, why: Refusal) {
+        // Nobody to ask for machines says nothing about the region.
+        if rests() {
+            return;
+        }
         self.vain += u32::from(why.is_none());
         self.never = why;
     }
@@ -171,6 +175,8 @@ struct State {
     /// The loop whose pieces are shared with copies.
     shared: Option<usize>,
     began: Option<Began>,
+    /// Until when nothing is split.
+    rest: Option<Instant>,
     /// How many single sections were begun, and what the last one gives to all.
     singles: u32,
     single: usize,
@@ -198,6 +204,7 @@ fn state() -> &'static mut State {
         places: Vec::new(),
         shared: None,
         began: None,
+        rest: None,
         singles: 0,
         single: 0,
         holds: 0,
@@ -303,7 +310,12 @@ fn try_it(body: Body, threads: u32) -> bool {
     if !good || unsafe { real!(omp_in_parallel: fn() -> c_int)() } != 0 {
         return false;
     }
-    state().known.get(&(body as usize)).map_or(true, |known| known.never.is_none() && !known.quick)
+    !rests() && state().known.get(&(body as usize)).map_or(true, |known| known.never.is_none() && !known.quick)
+}
+
+/// Whether nothing is split for now, as there was nobody to ask for machines.
+fn rests() -> bool {
+    state().rest.is_some_and(|until| Instant::now() < until)
 }
 
 fn known(body: Body) -> &'static mut Known {
@@ -781,6 +793,12 @@ unsafe fn split(job: Job, members: &[usize], undo: &mut Undo) -> Result<(u32, us
         Ok(who) => who,
         Err(why) => {
             home.stop(false);
+            if home.is_away() {
+                // The next regions would wait for it as long as this one did.
+                let rest = 10 * start.elapsed();
+                say(&format!("{why}. Nothing is split for the next {} s", rest.as_secs()));
+                state.rest = Some(Instant::now() + rest);
+            }
             return Err(why);
         }
     };

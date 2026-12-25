@@ -6,7 +6,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 cd "$1" || exit 1
 shift
 copies=${COPIES:-4} failed=0
-export BRAID_LOG=1 BRAID_LEAST=${BRAID_LEAST:-0.5}
+export BRAID_COPIES=${BRAID_COPIES:-processes} BRAID_LOG=1 BRAID_LEAST=${BRAID_LEAST:-0.5}
 for name in "$@"; do
     alone=$("./$name" | grep -a 'Time in seconds')
     timeout 200 "$here/braid" "$copies" "./$name" > "$name.split" 2> "$name.said"

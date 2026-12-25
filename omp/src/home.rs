@@ -63,6 +63,11 @@ impl Home {
         }
     }
 
+    /// Whether it did not answer when it was asked last.
+    pub fn is_away(&self) -> bool {
+        matches!(self, Home::Machines(it) if it.away.is_some())
+    }
+
     /// The copies that are no more.
     pub fn ended(&mut self) -> Result<HashSet<u32>, String> {
         match self {
@@ -229,6 +234,7 @@ impl Machines {
             Err(Not::Allowed(why)) => said = Some(Not::Allowed(why)),
             Err(away) => {
                 self.patience = Duration::from_secs(1);
+                self.away = Some(Instant::now());
                 return Err(away.say(self.service));
             }
         }

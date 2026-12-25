@@ -15,7 +15,7 @@ with braid.fork(8) as me:
 There is no job to define, nothing to pickle and no data to send out: every copy already has all of
 the program's memory, because it is the program.
 
-**Where this stands (23 December 2026): each copy can be a virtax machine of its own**, forked from the
+**Where this stands (25 December 2026): each copy can be a virtax machine of its own**, forked from the
 one the program runs in, on the same server or on another one of the cluster. The tests do it on a
 cluster of one server and on one of three workers.
 Without virtax the copies are processes on one computer, and the rest works the same.
@@ -32,6 +32,19 @@ python3 examples/render.py --copies 8 --out examples/render.png
 ```
 
 The picture has the same bytes for any number of copies. The last word of the output is its hash.
+
+## Programs that don't know of Braid
+
+```bash
+omp/braid 6 ./program
+```
+
+`omp/` does the same for programs that were never written for it. It takes an OpenMP program as GCC compiled it, in C,
+C++ or Fortran, and splits its long parallel regions over virtax machines. Nothing is changed or compiled again.
+
+The threads of a region become stacks in memory that can stop in one machine and go on in another. If something can't
+be split and stay right, the region is undone and runs with ordinary threads, and Braid says why.
+[omp/README.md](omp/README.md) has how it works, what it can't do, and what others did before.
 
 ## How it works
 

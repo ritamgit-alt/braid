@@ -1,0 +1,19 @@
+#!/bin/bash
+# Runs a program with two long regions where no service of Braid's answers. The result has to be the same, and only the
+# first region may wait for it.
+set -u
+cd "$(dirname "$0")"
+export BRAID_COPIES=machines BRAID_SERVICE=127.0.0.1 BRAID_LOG=1 BRAID_LEAST=0.5
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+gcc -O2 -fopenmp tests/static.c -o "$out/static" -lm || exit 1
+"$out/static" > "$out/plain"
+start=$SECONDS
+./braid 4 "$out/static" > "$out/split" 2> "$out/said"
+code=$? took=$((SECONDS - start)) times=$(grep -c 'does not answer' "$out/said")
+grep '^braid: ' "$out/said" | cut -c1-200
+if [ $code = 0 ] && cmp "$out/plain" "$out/split" && [ "$times" = 1 ] && [ $took -lt 20 ]; then
+    echo "ok    nobody to ask for machines, $took s"
+else
+    echo "WRONG: it ended with $code after $took s, and asked $times times" && exit 1
+fi

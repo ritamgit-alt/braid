@@ -1,0 +1,29 @@
+#!/bin/bash
+# Kills a copy in the middle of its work. The result has to be the same, and Braid has to say what it did about it.
+# HOW is how to kill one, which is given the process of the program, and WHAT is what has to be said.
+set -u
+cd "$(dirname "$0")"
+export BRAID_COPIES=${BRAID_COPIES:-processes} BRAID_LOG=1 BRAID_LEAST=${BRAID_LEAST:-0.5}
+out=$(mktemp -d)
+built=${BUILT:-$out}
+trap 'rm -rf "$out"' EXIT
+kill_one() { kill -9 "$(pgrep -P "$1" | head -n 1)"; }
+[ -x "$built/long" ] || gcc -O2 -fopenmp -DTURNS=1000000 tests/static.c -o "$built/long" -lm || exit 1
+[ -z "${ONLY_BUILD:-}" ] || exit 0
+"$built/long" > "$out/plain"
+./braid "${COPIES:-4}" "$built/long" > "$out/split" 2> "$out/said" &
+program=$!
+for _ in $(seq 200); do
+    grep -q 'it was forked in' "$out/said" && break
+    sleep 0.1
+done
+sleep 0.5
+${HOW:-kill_one} $program
+wait $program
+code=$?
+grep '^braid: ' "$out/said" | cut -c1-200
+if [ $code = 0 ] && cmp "$out/plain" "$out/split" && grep -q "${WHAT:-was lost}" "$out/said"; then
+    echo "ok    a copy was killed"
+else
+    echo "WRONG: it ended with $code" && exit 1
+fi

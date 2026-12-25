@@ -24,23 +24,23 @@ for source in "$@"; do
     start=$(date +%s%N)
     timeout 25 ./braid "$copies" "$built/$name" > "$out/split" 2> "$out/said"
     code=$? took=$((($(date +%s%N) - start) / 1000000))
-    good=yes
+    good=
     [ $code = 0 ] || good="it ended with $code"
-    cmp -s <(sort "$out/plain") <(sort "$out/split") || good="it printed something else"
-    [ "$(sort "$out/plain.err")" = "$(grep -v '^braid: ' "$out/said" | sort)" ] || good="stderr has something else"
+    cmp -s <(sort "$out/plain") <(sort "$out/split") || good+="; it printed something else"
+    [ "$(sort "$out/plain.err")" = "$(grep -v '^braid: ' "$out/said" | sort)" ] || good+="; stderr has something else"
     if [ "$wanted" = split ]; then
-        grep -q ' came home' "$out/said" || good="it was not split"
-        ! grep -q 'runs in one machine' "$out/said" || good="not all was split"
+        grep -q ' came home' "$out/said" || good+="; it was not split"
+        ! grep -q 'runs in one machine' "$out/said" || good+="; not all was split"
     elif [ "$wanted" = alone ]; then
-        ! grep -q 'runs in one machine\| came home' "$out/said" || good="it was split, or said why not"
+        ! grep -q 'runs in one machine\| came home' "$out/said" || good+="; it was split, or said why not"
     else
-        grep -q "runs in one machine: .*$wanted" "$out/said" || good="it did not say: $wanted"
+        grep -q "runs in one machine: .*$wanted" "$out/said" || good+="; it did not say: $wanted"
     fi
-    if [ "$good" = yes ]; then
+    if [ -z "$good" ]; then
         echo "ok    $name, $took ms"
     else
         failed=1
-        echo "WRONG $name, $took ms: $good"
+        echo "WRONG $name, $took ms: ${good#; }"
         diff -a <(sort "$out/plain") <(sort "$out/split") | head -5
         head -20 "$out/said"
     fi
