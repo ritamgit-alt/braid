@@ -28,7 +28,7 @@ pub fn len(code: &[u8]) -> Option<usize> {
 /// Whether the first instruction changes memory atomically. An exchange always does.
 pub fn is_atomic(code: &[u8]) -> bool {
     let op = code.iter().find(|byte| !matches!(byte, 0x66 | 0xf2 | 0xf3 | 0x40..=0x4f));
-    read(code).map_or(false, |(_, size)| size > 0) || matches!(op, Some(0x86 | 0x87))
+    read(code).is_some_and(|(_, size)| size > 0) || matches!(op, Some(0x86 | 0x87))
 }
 
 /// The length of the first instruction, and the bytes of the number that it changes atomically or 0.

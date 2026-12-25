@@ -12,11 +12,13 @@
 //! threads of the program's own OpenMP library in this one machine, as it would have without Braid. So the result is
 //! right either way.
 
+use crate::files::Files;
 use crate::heap::{self, Blocks, BRAID, LATER, MARK, MEMBER, PROGRAM, RESTS, TEAM, WHO};
 use crate::home::{Home, Who};
 use crate::hub::{hub, Board, Done, Piece, Rope};
 use crate::sys;
 use crate::threads::{self, Body, Inner, Stop, Thread};
+use crate::watch;
 use crate::world::{has_thread_variables, largest_atomic, Back, World};
 use braid::Patch;
 use std::cell::UnsafeCell;
@@ -248,8 +250,18 @@ pub fn is_real() -> bool {
 }
 
 /// Whether the work is shared at the moment, so that this may be a copy.
-pub fn is_split() -> bool {
+fn is_split() -> bool {
     MODE.load(Relaxed) == SPLIT
+}
+
+/// Whether the program's own code runs here on the main thread, in a region that is not left to the real library.
+pub fn is_with_program() -> bool {
+    !is_real() && WHO.load(Relaxed) >= MEMBER && is_main()
+}
+
+/// The same while the work is shared.
+pub fn is_apart() -> bool {
+    is_split() && is_with_program()
 }
 
 /// The standard error as it was when the program began. What goes to the usual one can be undone.
@@ -499,7 +511,7 @@ impl State {
 
     /// Whether the thread that runs has a piece of the loop that it came to last.
     fn is_in_loop(&self) -> bool {
-        self.began.map_or(false, |began| began.place == self.threads[self.now].place())
+        self.began.is_some_and(|began| began.place == self.threads[self.now].place())
     }
 }
 
@@ -637,6 +649,11 @@ pub unsafe fn with_threads<T>(what: &'static str, real: impl FnOnce() -> T) -> T
     let done = real();
     MODE.store(HOME, Relaxed);
     done
+}
+
+/// This thread waits for something that only another one can do, and does not say so to the library.
+pub unsafe fn waits_itself() -> ! {
+    fail("a thread waits for another one in a loop of its own".into())
 }
 
 /// A lock is held by a thread that can't go on before this one does.
@@ -884,6 +901,7 @@ struct Undo {
     back: Vec<Back>,
     threads: Vec<(Thread, Vec<u8>)>,
     places: Vec<Place>,
+    files: Files,
     output: Output,
     /// How long one thread ran alone, and how long the work was shared.
     alone: Duration,
@@ -906,12 +924,14 @@ impl Undo {
         let blocks = TEAM[0].with(|blocks| *blocks);
         RESTS.store(true, Relaxed);
         MARK.store(blocks.used, Relaxed);
+        watch::start();
         Ok(Undo {
             caller,
             blocks,
             back: Vec::new(),
             threads: state.threads.iter().map(|thread| (*thread, thread.stack().to_vec())).collect(),
             places: state.places.clone(),
+            files: Files::now(ERRORS.load(Relaxed)),
             output: Output::keep()?,
             alone: Duration::ZERO,
             shared: Duration::ZERO,
@@ -927,6 +947,7 @@ impl Undo {
 
     /// All stays as it is now if it is good, and becomes what it was if not.
     fn close(&mut self, good: bool) {
+        watch::stop();
         self.output.let_go(good);
         let later = std::mem::take(&mut *LATER.lock().unwrap());
         RESTS.store(false, Relaxed);
@@ -936,6 +957,7 @@ impl Undo {
         if good {
             return heap::catch_up(later);
         }
+        self.files.go_back();
         TEAM[0].with(|blocks| *blocks = self.blocks);
         let world = state.world.as_mut().unwrap();
         let mut back = world.undo().is_ok() && self.back.iter().rev().all(|back| world.go_back(back));
@@ -1043,7 +1065,15 @@ unsafe extern "C" fn be_a_copy(copy: *mut c_void) {
     });
     MARK.store(from, Relaxed);
     LATER.lock().unwrap().clear();
-    let ran = share(job, &members, number);
+    let files = Files::now(ERRORS.load(Relaxed));
+    watch::start();
+    let mut ran = share(job, &members, number);
+    watch::stop();
+    // This writes what is still to be written, so that it shows.
+    sys::fflush(null_mut());
+    if ran.is_ok() && files != Files::now(ERRORS.load(Relaxed)) {
+        ran = Err("it uses a file".into());
+    }
     let state = self::state();
     let Role::Copy(rope) = &mut state.role else { quit("it is no copy".into()) };
     let ran = ran.unwrap_or_else(|why| {
@@ -1051,7 +1081,6 @@ unsafe extern "C" fn be_a_copy(copy: *mut c_void) {
         home.leave();
         sys::_exit(1)
     });
-    sys::fflush(null_mut());
     let end = TEAM[number as usize].with(|blocks| blocks.used);
     let done = Done {
         patch: state.world.as_ref().unwrap().patch(number).unwrap_or_else(|why| quit(why)),

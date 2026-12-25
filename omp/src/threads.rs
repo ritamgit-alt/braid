@@ -265,16 +265,6 @@ pub unsafe fn guard(spans: impl Iterator<Item = (usize, usize)>) {
     sigaction(SIGSEGV, &handler, null_mut());
 }
 
-/// Before the kernel writes here for a system call. It would not ask, but refuse.
-pub unsafe fn will_write(at: usize, len: usize) {
-    let guarded = &*addr_of!(GUARDED);
-    for (from, to) in guarded.iter().map(|it| (it.0.max(at & !(PAGE - 1)), it.1.min(at.saturating_add(len)))) {
-        if from < to {
-            mprotect(from as *mut c_void, (to - from + PAGE - 1) & !(PAGE - 1), READ_WRITE);
-        }
-    }
-}
-
 unsafe extern "C" fn on_write(_: c_int, info: *const usize, context: *const usize) {
     // struct siginfo has the address as its third word. In ucontext the registers begin at the sixth, and the
     // address of the instruction is the 17th of them.

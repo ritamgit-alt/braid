@@ -23,6 +23,15 @@ pub const NOHANG: c_int = 1;
 pub const SIGSEGV: c_int = 11;
 pub const SA_SIGINFO: c_int = 4;
 pub const SA_NODEFER: c_int = 0x4000_0000;
+pub const SA_RESTART: c_int = 0x1000_0000;
+/// One of those that have no meaning of their own.
+pub const SIGNAL: c_int = 58;
+/// The time that the calling thread has worked.
+pub const THREAD_TIME: c_int = 3;
+/// A timer's signal goes to one thread.
+pub const THREAD: c_int = 4;
+pub const FROM_START: c_int = 0;
+pub const FROM_HERE: c_int = 1;
 
 /// A type of C whose size is enough to know.
 #[repr(C, align(16))]
@@ -72,6 +81,16 @@ pub struct Handler {
     pub restorer: usize,
 }
 
+/// struct sigevent
+#[repr(C)]
+pub struct Event {
+    pub value: usize,
+    pub signal: c_int,
+    pub notify: c_int,
+    pub thread: c_int,
+    pub rest: [c_int; 11],
+}
+
 #[repr(C)]
 pub struct Poll {
     pub file: c_int,
@@ -106,11 +125,17 @@ extern "C" {
     pub fn dup2(from: c_int, to: c_int) -> c_int;
     pub fn close(file: c_int) -> c_int;
     pub fn isatty(file: c_int) -> c_int;
+    pub fn lseek(file: c_int, at: i64, from: c_int) -> i64;
+    pub fn gettid() -> c_int;
+    pub fn timer_create(clock: c_int, event: *const Event, timer: *mut usize) -> c_int;
+    pub fn timer_settime(timer: usize, flags: c_int, new: *const [[i64; 2]; 2], old: *mut [[i64; 2]; 2]) -> c_int;
+    pub fn timer_delete(timer: usize) -> c_int;
     pub fn fcntl(file: c_int, what: c_int, ...) -> c_int;
     pub fn fflush(stream: *mut c_void) -> c_int;
     pub fn setvbuf(stream: *mut c_void, buffer: *mut c_char, mode: c_int, len: usize) -> c_int;
     pub fn setsockopt(file: c_int, level: c_int, name: c_int, value: *const c_void, len: u32) -> c_int;
     pub static stdout: *mut c_void;
+    pub static stderr: *mut c_void;
 
     pub fn __libc_malloc(len: usize) -> *mut c_void;
     pub fn __libc_calloc(count: usize, len: usize) -> *mut c_void;

@@ -7,6 +7,7 @@
 
 #![allow(clippy::missing_safety_doc)]
 
+mod files;
 mod gomp;
 mod heap;
 mod home;
@@ -14,6 +15,7 @@ mod hub;
 mod region;
 mod sys;
 mod threads;
+mod watch;
 mod world;
 mod x86;
 

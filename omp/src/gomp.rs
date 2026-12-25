@@ -2,8 +2,8 @@
 //! region it is called from runs here.
 
 use crate::region::{self, barrier, enter, is_real, next, one_at_a_time, single, with_threads, Loop};
-use crate::sys::Start;
-use crate::threads::{self, Body};
+use crate::sys::{self, Start};
+use crate::threads::Body;
 use crate::{is_known, real, world};
 use std::ffi::{c_int, c_long, c_uint, c_ulong, c_void};
 use std::hint::black_box;
@@ -18,9 +18,10 @@ fn few(threads: c_uint) -> c_uint {
 
 /// An address below which nothing on the stack is the program's, as long as the function that has it runs.
 macro_rules! here {
-    () => {
-        black_box(&0u8) as *const u8 as usize
-    };
+    () => {{
+        let here = 0u8;
+        black_box(&here) as *const u8 as usize
+    }};
 }
 
 /// A region with loops of all kinds, and other things.
@@ -457,23 +458,43 @@ pub unsafe extern "C" fn pthread_create(thread: *mut c_ulong, attr: *const c_voi
     done
 }
 
-/// System calls that write to the program's memory. In a copy the kernel would refuse where a write is watched.
-macro_rules! writes {
-    ($($name:ident($($arg:ident: $of:ty),*) -> $back:ty, $at:expr, $len:expr;)*) => {$(
+/// What has to do with files is done at home. In a copy it would be lost with the copy.
+macro_rules! files {
+    ($($name:ident($($arg:ident: $of:ty),*) -> $back:ty $(, except $here:expr)?;)*) => {$(
         #[no_mangle]
         pub unsafe extern "C" fn $name($($arg: $of),*) -> $back {
-            if region::is_split() {
-                threads::will_write($at as usize, $len);
+            if region::is_apart() $(&& !$here)? {
+                one_at_a_time("a file");
             }
             real!($name: fn($($of),*) -> $back)($($arg),*)
         }
     )*};
 }
 
-writes! {
-    read(file: c_int, to: Data, len: usize) -> isize, to, len;
-    pread(file: c_int, to: Data, len: usize, at: i64) -> isize, to, len;
-    pread64(file: c_int, to: Data, len: usize, at: i64) -> isize, to, len;
-    recv(file: c_int, to: Data, len: usize, flags: c_int) -> isize, to, len;
-    fread(to: Data, size: usize, count: usize, file: Data) -> usize, to, size.saturating_mul(count);
+type Text = *const std::ffi::c_char;
+
+files! {
+    read(file: c_int, to: Data, len: usize) -> isize;
+    pread(file: c_int, to: Data, len: usize, at: i64) -> isize;
+    pread64(file: c_int, to: Data, len: usize, at: i64) -> isize;
+    write(file: c_int, from: Data, len: usize) -> isize, except (file == 1 || file == 2);
+    pwrite(file: c_int, from: Data, len: usize, at: i64) -> isize;
+    pwrite64(file: c_int, from: Data, len: usize, at: i64) -> isize;
+    send(file: c_int, from: Data, len: usize, flags: c_int) -> isize;
+    recv(file: c_int, to: Data, len: usize, flags: c_int) -> isize;
+    // What comes last is only there for some flags. Then it is in the same register as here.
+    open(path: Text, flags: c_int, rights: c_uint) -> c_int;
+    open64(path: Text, flags: c_int, rights: c_uint) -> c_int;
+    openat(folder: c_int, path: Text, flags: c_int, rights: c_uint) -> c_int;
+    openat64(folder: c_int, path: Text, flags: c_int, rights: c_uint) -> c_int;
+    fopen(path: Text, how: Text) -> Data;
+    fopen64(path: Text, how: Text) -> Data;
+    fclose(file: Data) -> c_int;
+    fread(to: Data, size: usize, count: usize, file: Data) -> usize;
+    fwrite(from: Data, size: usize, count: usize, file: Data) -> usize, except is_said(file);
+    fputs(text: Text, file: Data) -> c_int, except is_said(file);
+}
+
+unsafe fn is_said(file: Data) -> bool {
+    file == sys::stdout || file == sys::stderr
 }
