@@ -1,7 +1,7 @@
 //! The functions of GCC's OpenMP library that a compiled program calls. Each goes on to the real one, unless the
 //! region it is called from runs here.
 
-use crate::region::{self, barrier, enter, is_real, next, one_at_a_time, single, with_threads, Loop};
+use crate::region::{self, at_home, barrier, enter, hold, is_real, let_go, next, single, with_threads, Loop};
 use crate::sys::{self, Start};
 use crate::threads::Body;
 use crate::{is_known, real, world};
@@ -272,10 +272,10 @@ waits! {
     GOMP_barrier_cancel() -> bool, { barrier(); false };
     GOMP_loop_end_cancel() -> bool, { barrier(); false };
     GOMP_sections_end_cancel() -> bool, { barrier(); false };
-    GOMP_critical_start(), one_at_a_time("a critical section");
-    GOMP_critical_end(), ();
-    GOMP_atomic_start(), one_at_a_time("atomic operations");
-    GOMP_atomic_end(), ();
+    GOMP_critical_start(), hold("a critical section");
+    GOMP_critical_end(), let_go();
+    GOMP_atomic_start(), hold("atomic operations");
+    GOMP_atomic_end(), let_go();
 }
 
 #[no_mangle]
@@ -283,51 +283,61 @@ pub unsafe extern "C" fn GOMP_critical_name_start(name: *mut Data) {
     if is_real() {
         return real!(GOMP_critical_name_start: fn(*mut Data))(name);
     }
-    one_at_a_time("a critical section");
+    hold("a critical section");
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn GOMP_critical_name_end(name: *mut Data) {
     if is_real() {
-        real!(GOMP_critical_name_end: fn(*mut Data))(name)
+        return real!(GOMP_critical_name_end: fn(*mut Data))(name);
     }
+    let_go();
 }
 
-/// Locks are memory like any other, so at home the real functions do what is right. But nobody can wait there.
+/// Locks are memory like any other, so at home the real functions do what is right. But nobody can wait there. With
+/// `$free` a try says that it has the lock.
 macro_rules! locks {
-    ($($set:ident $test:ident $unset:ident)*) => {$(
+    ($($when:ident $free:literal: $set:ident($back:ty) $test:ident $unset:ident;)*) => {$(
         #[no_mangle]
-        pub unsafe extern "C" fn $set(lock: Data) {
-            if is_real() {
-                return real!($set: fn(Data))(lock);
+        pub unsafe extern "C" fn $set(lock: Data) -> $back {
+            if !region::$when() {
+                return real!($set: fn(Data) -> $back)(lock);
             }
-            one_at_a_time("a lock");
-            if real!($test: fn(Data) -> c_int)(lock) == 0 {
+            hold("a lock");
+            if real!($test: fn(Data) -> c_int)(lock) != $free {
                 region::is_locked();
             }
+            <$back>::default()
         }
 
         #[no_mangle]
         pub unsafe extern "C" fn $test(lock: Data) -> c_int {
-            if !is_real() {
-                one_at_a_time("a lock");
+            let ours = region::$when();
+            if ours {
+                hold("a lock");
             }
-            real!($test: fn(Data) -> c_int)(lock)
+            let got = real!($test: fn(Data) -> c_int)(lock);
+            if ours && got != $free {
+                let_go();
+            }
+            got
         }
 
         #[no_mangle]
-        pub unsafe extern "C" fn $unset(lock: Data) {
-            if !is_real() {
-                one_at_a_time("a lock");
+        pub unsafe extern "C" fn $unset(lock: Data) -> $back {
+            if region::$when() {
+                let_go();
             }
-            real!($unset: fn(Data))(lock)
+            real!($unset: fn(Data) -> $back)(lock)
         }
     )*};
 }
 
 locks! {
-    omp_set_lock omp_test_lock omp_unset_lock
-    omp_set_nest_lock omp_test_nest_lock omp_unset_nest_lock
+    is_with_program 1: omp_set_lock(()) omp_test_lock omp_unset_lock;
+    is_with_program 1: omp_set_nest_lock(()) omp_test_nest_lock omp_unset_nest_lock;
+    is_with_program 0: pthread_mutex_lock(c_int) pthread_mutex_trylock pthread_mutex_unlock;
+    is_with_program 0: pthread_spin_lock(c_int) pthread_spin_trylock pthread_spin_unlock;
 }
 
 /// What is left to the real library with all its threads.
@@ -464,7 +474,7 @@ macro_rules! files {
         #[no_mangle]
         pub unsafe extern "C" fn $name($($arg: $of),*) -> $back {
             if region::is_apart() $(&& !$here)? {
-                one_at_a_time("a file");
+                at_home("a file");
             }
             real!($name: fn($($of),*) -> $back)($($arg),*)
         }
@@ -472,15 +482,16 @@ macro_rules! files {
 }
 
 type Text = *const std::ffi::c_char;
+type From = *const c_void;
 
 files! {
     read(file: c_int, to: Data, len: usize) -> isize;
     pread(file: c_int, to: Data, len: usize, at: i64) -> isize;
     pread64(file: c_int, to: Data, len: usize, at: i64) -> isize;
-    write(file: c_int, from: Data, len: usize) -> isize, except (file == 1 || file == 2);
-    pwrite(file: c_int, from: Data, len: usize, at: i64) -> isize;
-    pwrite64(file: c_int, from: Data, len: usize, at: i64) -> isize;
-    send(file: c_int, from: Data, len: usize, flags: c_int) -> isize;
+    write(file: c_int, from: From, len: usize) -> isize, except (file == 1 || file == 2);
+    pwrite(file: c_int, from: From, len: usize, at: i64) -> isize;
+    pwrite64(file: c_int, from: From, len: usize, at: i64) -> isize;
+    send(file: c_int, from: From, len: usize, flags: c_int) -> isize;
     recv(file: c_int, to: Data, len: usize, flags: c_int) -> isize;
     // What comes last is only there for some flags. Then it is in the same register as here.
     open(path: Text, flags: c_int, rights: c_uint) -> c_int;
@@ -491,7 +502,7 @@ files! {
     fopen64(path: Text, how: Text) -> Data;
     fclose(file: Data) -> c_int;
     fread(to: Data, size: usize, count: usize, file: Data) -> usize;
-    fwrite(from: Data, size: usize, count: usize, file: Data) -> usize, except is_said(file);
+    fwrite(from: From, size: usize, count: usize, file: Data) -> usize, except is_said(file);
     fputs(text: Text, file: Data) -> c_int, except is_said(file);
 }
 

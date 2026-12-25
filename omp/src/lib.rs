@@ -6,6 +6,8 @@
 //! from one machine to another, `world` what is merged.
 
 #![allow(clippy::missing_safety_doc)]
+// `open` takes any number of arguments in C, and gets the same registers as with three. Older compilers don't ask.
+#![allow(unknown_lints, invalid_runtime_symbol_definitions)]
 
 mod files;
 mod gomp;

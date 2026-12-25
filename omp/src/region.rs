@@ -173,6 +173,8 @@ struct State {
     /// How many single sections were begun, and what the last one gives to all.
     singles: u32,
     single: usize,
+    /// How many locks and critical sections the thread that runs is in.
+    holds: u32,
     /// Whether all that the region did can still be undone.
     undoable: bool,
     role: Role,
@@ -197,6 +199,7 @@ fn state() -> &'static mut State {
         began: None,
         singles: 0,
         single: 0,
+        holds: 0,
         undoable: false,
         role: Role::Nobody,
         why: String::new(),
@@ -421,7 +424,7 @@ fn assemble(body: Body, data: *mut c_void, count: u32, turns: Option<Loop>) {
 unsafe fn go_on(index: usize, mode: u8, who: u32) -> Stop {
     let state = state();
     let (body, data) = state.code.expect("there is no region");
-    (state.now, state.began) = (index, None);
+    (state.now, state.began, state.holds) = (index, None, 0);
     let thread: *mut Thread = &mut state.threads[index];
     MODE.store(mode, Relaxed);
     let before = WHO.swap(who, Relaxed);
@@ -451,13 +454,21 @@ unsafe fn conduct(undo: &mut Undo, mut left: Option<Duration>) -> Result<(), Ref
         };
         let (first, before) = (*first, threads[*first].stop);
         let others = |stop| others.iter().copied().filter(move |index| state().threads[*index].stop == stop);
+        // So much that it is worth it if all have as much to do. One that is alone goes on to its end.
+        let enough = if before == Stop::Home { Duration::ZERO } else { least() / ready.len() as u32 };
         let start = Instant::now();
+        watch::until((ready.len() > 1).then(|| start + enough));
         let stop = if left.is_some() { Stop::Loop } else { go_on(first, HOME, MEMBER) };
+        watch::until(None);
         let took = start.elapsed();
-        undo.alone += took;
+        if ready.len() > 1 {
+            undo.alone += took;
+        }
         let (job, members, left) = match stop {
             Stop::Failed => return Err(Some(std::mem::take(&mut state().why))),
-            Stop::Loop if others(Stop::Home).next().is_some() => continue,
+            Stop::Loop | Stop::Free if others(Stop::Home).next().is_some() => continue,
+            // It has more to do than what it took until now, and so have the others.
+            Stop::Free => (Job::Whole, ready.clone(), took * ready.len() as u32),
             Stop::Loop => {
                 let place = state().threads[first].place();
                 if let Some(what) = state().places[place].why {
@@ -474,15 +485,16 @@ unsafe fn conduct(undo: &mut Undo, mut left: Option<Duration>) -> Result<(), Ref
             }
         };
         if left >= least() && members.len() > 1 && COPIES.load(Relaxed) > 1 {
-            if before == Stop::Home && matches!(job, Job::Whole) {
-                return Err(Some("its threads have much to do after what only one can do at a time".into()));
-            }
             let body = state().code.map_or_else(String::new, |code| name(code.0));
             chat(|| format!("{body} would take {:.1} s more alone", left.as_secs_f64()));
             let start = Instant::now();
             let (copies, changed) = split(job, &members, undo).map_err(Some)?;
             let took = start.elapsed();
             undo.shared += took;
+            // They came back soon, with almost nothing done.
+            if took < left / (2 * copies) && state().threads.iter().any(|thread| thread.stop == Stop::Home) {
+                return Err(Some("again and again its threads do what only one can do at a time".into()));
+            }
             let took = took.as_secs_f64();
             chat(|| format!("{body} ran in {copies} copies for {took:.1} s, and {changed} bytes came home"));
             continue;
@@ -623,8 +635,9 @@ pub unsafe fn barrier() {
     }
 }
 
-/// This thread does something that only one can do at a time. At home that is so, as one runs at a time there.
-pub unsafe fn one_at_a_time(what: &'static str) {
+/// This thread does something that only one can do at a time, or only the program itself. So it goes home for that,
+/// where one runs at a time.
+pub unsafe fn at_home(what: &'static str) {
     while is_split() {
         if state().is_in_loop() {
             fail(format!("it uses {what} in its loop"));
@@ -644,11 +657,31 @@ pub unsafe fn with_threads<T>(what: &'static str, real: impl FnOnce() -> T) -> T
     if state().undoable || is_split() {
         fail(format!("it uses {what}"));
     }
-    one_at_a_time(what);
+    at_home(what);
     MODE.store(REAL, Relaxed);
     let done = real();
     MODE.store(HOME, Relaxed);
     done
+}
+
+/// Whether the thread that runs can be stopped in the middle of what it does, and go on elsewhere.
+pub fn can_stop() -> bool {
+    MODE.load(Relaxed) == HOME && state().holds == 0 && !state().is_in_loop()
+}
+
+pub unsafe fn stop_here() {
+    stop(Stop::Free);
+}
+
+/// From now on this thread has what others may wait for.
+pub unsafe fn hold(what: &'static str) {
+    at_home(what);
+    state().holds += 1;
+}
+
+pub fn let_go() {
+    let holds = &mut state().holds;
+    *holds = holds.saturating_sub(1);
 }
 
 /// This thread waits for something that only another one can do, and does not say so to the library.
@@ -666,7 +699,7 @@ pub unsafe fn single() -> bool {
     if thread().inner.depth > 0 {
         return true;
     }
-    one_at_a_time("a single section");
+    at_home("a single section");
     let (thread, state) = (thread(), state());
     thread.singles += 1;
     let first = thread.singles > state.singles;

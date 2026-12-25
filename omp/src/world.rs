@@ -148,12 +148,19 @@ fn without(span: Span, others: &[Span]) -> Vec<Span> {
     left
 }
 
+/// Where the code of the program is, of its own libraries, and of the one for mathematics.
+pub fn code() -> Vec<Span> {
+    let own = objects().1;
+    let is_code = |it: &Mapped| {
+        let name = it.path.rsplit('/').next().unwrap_or("");
+        it.runs && (name.starts_with("libm.") || own.iter().any(|span| span.0 < it.span.1 && it.span.0 < span.1))
+    };
+    maps().unwrap_or_default().into_iter().filter(is_code).map(|it| it.span).collect()
+}
+
 /// How large the numbers are that the program or a library of its own changes atomically. 1 if it has none.
 pub fn largest_atomic() -> u64 {
-    let own = objects().1;
-    let maps = maps().unwrap_or_default().into_iter().filter(|it| it.runs);
-    let code = |it: Mapped| own.iter().any(|span| span.0 < it.span.1 && it.span.0 < span.1).then_some(it.span);
-    let code = maps.filter_map(code).map(|(from, to)| unsafe { slice::from_raw_parts(from as *const u8, to - from) });
+    let code = code().into_iter().map(|(from, to)| unsafe { slice::from_raw_parts(from as *const u8, to - from) });
     code.map(crate::x86::largest_atomic).max().unwrap_or(1)
 }
 
