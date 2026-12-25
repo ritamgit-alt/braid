@@ -13,13 +13,14 @@
 //! right either way.
 
 use crate::files::Files;
+use crate::real;
 use crate::heap::{self, Blocks, BRAID, LATER, MARK, MEMBER, PROGRAM, RESTS, TEAM, WHO};
 use crate::home::{Home, Who};
 use crate::hub::{hub, Board, Done, Piece, Rope};
 use crate::sys;
 use crate::threads::{self, Body, Inner, Stop, Thread};
-use crate::watch;
-use crate::world::{has_thread_variables, largest_atomic, Back, World};
+use crate::world::{largest_atomic, Back, World};
+use crate::{variables, watch};
 use braid::Patch;
 use std::cell::UnsafeCell;
 use std::collections::HashMap;
@@ -299,7 +300,7 @@ fn is_main() -> bool {
 fn try_it(body: Body, threads: u32) -> bool {
     let good = COPIES.load(Relaxed) >= 2 && is_real() && is_main() && (2..=threads::MOST as u32).contains(&threads);
     // A region inside of one that runs with threads is theirs.
-    if !good || unsafe { crate::real!(omp_in_parallel: fn() -> c_int)() } != 0 {
+    if !good || unsafe { real!(omp_in_parallel: fn() -> c_int)() } != 0 {
         return false;
     }
     state().known.get(&(body as usize)).map_or(true, |known| known.never.is_none() && !known.quick)
@@ -311,12 +312,15 @@ fn known(body: Body) -> &'static mut Known {
 
 /// Leaves it to the real library, and sees if it takes long enough to try it next time. If it does and can't be
 /// split, it is time to say why.
-fn leave_it(body: Body, real: impl FnOnce()) {
+unsafe fn leave_it(body: Body, count: u32, real: impl FnOnce()) {
+    if is_real() && is_main() && real!(omp_in_parallel: fn() -> c_int)() == 0 {
+        variables::to_real(count);
+    }
     let start = Instant::now();
     real();
     if COPIES.load(Relaxed) > 0 && is_real() && is_main() {
         // With a thread on each processor. If they were fewer it was less, and the next try finds out.
-        let processors = unsafe { crate::real!(omp_get_num_procs: fn() -> c_int)() };
+        let processors = real!(omp_get_num_procs: fn() -> c_int)();
         let known = known(body);
         known.quick = known.vain > 2 || least() > start.elapsed() * processors.max(1) as u32;
         if let (false, false, Some(why)) = (known.quick, known.said, &known.never) {
@@ -328,6 +332,17 @@ fn leave_it(body: Body, real: impl FnOnce()) {
 
 fn asked_for(threads: u32) -> u32 {
     if threads > 0 { threads } else { THREADS.load(Relaxed) }
+}
+
+/// How many threads to ask the real library for: what the program wants, or as many as fit this machine if it only
+/// repeats what it was told. But a thread with variables of its own has to be there again.
+pub fn few(asked: u32) -> u32 {
+    match COPIES.load(Relaxed) {
+        0 => asked,
+        _ if variables::are_there() => asked_for(asked),
+        _ if asked == THREADS.load(Relaxed) => 0,
+        _ => asked,
+    }
 }
 
 /// Why something is not done. None if it is only not worth it.
@@ -350,9 +365,10 @@ unsafe fn whole(
 ) {
     let count = asked_for(asked);
     if !try_it(body, count) {
-        return leave_it(body, real);
+        return leave_it(body, count, real);
     }
     WHO.store(BRAID, Relaxed);
+    variables::from_real(count);
     assemble(body, data, count, turns);
     let start = Instant::now();
     let done = Undo::open(caller).map_err(Some).and_then(|mut undo| {
@@ -362,10 +378,13 @@ unsafe fn whole(
     });
     WHO.store(PROGRAM, Relaxed);
     match done {
-        Ok(shared) => known(body).quick = shared.is_zero() && start.elapsed() < TRY / 2,
+        Ok(shared) => {
+            known(body).quick = shared.is_zero() && start.elapsed() < TRY / 2;
+            variables::ran_here();
+        }
         Err(why) => {
             known(body).learn(why);
-            leave_it(body, real);
+            leave_it(body, count, real);
         }
     }
 }
@@ -377,8 +396,9 @@ pub unsafe fn parallel_loop(
 ) {
     let count = asked_for(asked);
     if !try_it(body, count) {
-        return leave_it(body, || real(turns));
+        return leave_it(body, count, || real(turns));
     }
+    variables::from_real(count);
     assemble(body, data, count, Some(turns));
     let start = Instant::now();
     go_on(0, HOME, PROGRAM);
@@ -386,7 +406,7 @@ pub unsafe fn parallel_loop(
     let rest = turns.after(place.at);
     if rest.count == 0 {
         known(body).quick = start.elapsed() < TRY / 2;
-        return;
+        return variables::ran_here();
     }
     let done = match (place.why, state().left_of_loop(0)) {
         (Some(what), _) => Err(Some(format!("it uses {what} in its loop"))),
@@ -407,7 +427,9 @@ pub unsafe fn parallel_loop(
         // The first thread is out of the loop, and does what comes after it.
         state().places[0].at = turns.count;
         go_on(0, HOME, PROGRAM);
-        leave_it(body, || real(rest));
+        leave_it(body, count, || real(rest));
+    } else {
+        variables::ran_here();
     }
 }
 
@@ -946,8 +968,8 @@ struct Undo {
 
 impl Undo {
     fn open(caller: usize) -> Result<Undo, String> {
-        if has_thread_variables() {
-            return Err("it has variables of which each thread has its own".into());
+        if variables::are_elsewhere() {
+            return Err("a library of it has variables of which each thread has its own".into());
         }
         // What the program has printed already is no part of it.
         unsafe { sys::fflush(null_mut()) };
@@ -965,7 +987,7 @@ impl Undo {
             caller,
             blocks,
             back: Vec::new(),
-            threads: state.threads.iter().map(|thread| (*thread, thread.stack().to_vec())).collect(),
+            threads: state.threads.iter().map(|thread| (*thread, thread.save())).collect(),
             places: state.places.clone(),
             files: Files::now(ERRORS.load(Relaxed)),
             output: Output::keep()?,
@@ -1123,7 +1145,7 @@ unsafe extern "C" fn be_a_copy(copy: *mut c_void) {
         heap: (from, std::slice::from_raw_parts(from as *const u8, end - from).to_vec()),
         freed: std::mem::take(&mut *LATER.lock().unwrap()),
         said: said.map(read_back),
-        threads: ran.iter().map(|index| (state.threads[*index], state.threads[*index].stack().to_vec())).collect(),
+        threads: ran.iter().map(|index| (state.threads[*index], state.threads[*index].save())).collect(),
     };
     if let Err(error) = rope.done(&done) {
         quit(format!("the program did not take what it did: {error}"));

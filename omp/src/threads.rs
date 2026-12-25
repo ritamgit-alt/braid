@@ -11,7 +11,7 @@
 //! registers on its stack by then, and when the thread goes on at home, it begins with that instruction.
 
 use crate::sys::*;
-use crate::x86;
+use crate::{variables, x86};
 use std::ffi::{c_int, c_void};
 use std::ptr::{addr_of, addr_of_mut, null_mut};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -93,8 +93,13 @@ pub fn span() -> (usize, usize) {
     (start, start + (MOST + 1) * SIZE)
 }
 
-fn top(number: usize) -> usize {
+/// Where the addresses of this thread end. Its own variables are up there, and its stack is below them.
+pub fn end(number: usize) -> usize {
     START.load(Relaxed) + (number + 1) * SIZE
+}
+
+fn top(number: usize) -> usize {
+    end(number) - variables::size()
 }
 
 /// Makes a stack on which `body` begins as soon as someone switches to it.
@@ -118,11 +123,15 @@ impl Thread {
 
     /// Runs this thread until it stops. `body` is where a new one begins.
     pub unsafe fn go_on(&mut self, body: Body, data: *mut c_void) {
+        let number = self.number as usize;
         if self.stop == Stop::New {
-            self.sp = prepare(self.number as usize, body, data);
+            self.sp = prepare(number, body, data);
+            variables::prepare(number, end(number));
         }
         let behind = BEHIND;
+        variables::enter(number, end(number));
         braid_switch(addr_of_mut!(BEHIND), self.sp);
+        variables::leave();
         BEHIND = behind;
     }
 
@@ -132,25 +141,28 @@ impl Thread {
         braid_switch(addr_of_mut!((*this).sp), BEHIND);
     }
 
-    /// What is on its stack. Nothing if it has not begun or has nothing more to do.
-    pub fn stack(&self) -> &[u8] {
-        if matches!(self.stop, Stop::New | Stop::Done) {
-            return &[];
-        }
-        unsafe { std::slice::from_raw_parts(self.sp as *const u8, top(self.number as usize) - self.sp) }
+    fn depth(&self) -> usize {
+        // One that has not begun or has nothing more to do has nothing on its stack.
+        if matches!(self.stop, Stop::New | Stop::Done) { 0 } else { top(self.number as usize) - self.sp }
     }
 
-    /// Puts back what was on its stack. False if it does not fit there.
-    pub fn put_back(&self, stack: &[u8]) -> bool {
-        if matches!(self.stop, Stop::New | Stop::Done) {
-            return stack.is_empty();
+    /// What is on its stack, and then what is in its own variables.
+    pub fn save(&self) -> Vec<u8> {
+        let (number, depth) = (self.number as usize, self.depth());
+        let stack = unsafe { std::slice::from_raw_parts((top(number) - depth) as *const u8, depth) };
+        [stack, &variables::save(number, end(number))].concat()
+    }
+
+    /// Puts that back. False if it does not fit there.
+    pub fn put_back(&self, saved: &[u8]) -> bool {
+        let number = self.number as usize;
+        let most = SIZE - 2 * PAGE - variables::size();
+        if number >= MOST || self.sp > top(number) || self.depth() > saved.len().min(most) {
+            return false;
         }
-        let top = top(self.number as usize);
-        let good = (self.number as usize) < MOST && stack.len() < SIZE - PAGE && self.sp == top - stack.len();
-        if good {
-            unsafe { std::ptr::copy_nonoverlapping(stack.as_ptr(), self.sp as *mut u8, stack.len()) };
-        }
-        good
+        let (stack, own) = saved.split_at(self.depth());
+        unsafe { std::ptr::copy_nonoverlapping(stack.as_ptr(), (top(number) - stack.len()) as *mut u8, stack.len()) };
+        variables::put_back(number, end(number), own)
     }
 
     pub fn as_bytes(&self) -> Vec<u8> {

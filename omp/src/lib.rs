@@ -17,6 +17,7 @@ mod hub;
 mod region;
 mod sys;
 mod threads;
+mod variables;
 mod watch;
 mod world;
 mod x86;
@@ -31,6 +32,7 @@ static BEGIN: extern "C" fn() = begin;
 extern "C" fn begin() {
     heap::MAIN.store(unsafe { sys::pthread_self() } as usize, Ordering::Relaxed);
     world::remember_early();
+    variables::find();
     region::begin();
 }
 

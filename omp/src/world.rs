@@ -134,6 +134,11 @@ fn objects() -> (Vec<Span>, Vec<Span>) {
     (found.0, found.1)
 }
 
+/// The memory of the program and of its own libraries.
+pub fn own() -> Vec<Span> {
+    objects().1
+}
+
 /// What is left of a span without others.
 fn without(span: Span, others: &[Span]) -> Vec<Span> {
     let mut left = vec![span];
@@ -187,27 +192,6 @@ impl Back {
             (*at, &self.bytes[from - len..from])
         })
     }
-}
-
-/// Whether the program has variables of which each thread has its own. In a region all threads are the main one.
-pub fn has_thread_variables() -> bool {
-    extern "C" fn each(it: *const Loaded, _: usize, found: *mut c_void) -> c_int {
-        const THREAD_VARIABLES: u32 = 7;
-        let it = unsafe { &*it };
-        let parts = unsafe { slice::from_raw_parts(it.parts, it.count.into()) };
-        let mine = objects().1;
-        let own = parts.iter().any(|part| {
-            let at = it.base + part.at as usize;
-            part.kind == 1 && mine.iter().any(|span| (span.0..span.1).contains(&at))
-        });
-        if own && parts.iter().any(|part| part.kind == THREAD_VARIABLES && part.len > 0) {
-            unsafe { *found.cast::<bool>() = true };
-        }
-        0
-    }
-    let mut found = false;
-    unsafe { dl_iterate_phdr(each, ptr::addr_of_mut!(found).cast()) };
-    found
 }
 
 impl World {

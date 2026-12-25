@@ -9,13 +9,17 @@ copies=${COPIES:-4} out=$(mktemp -d) failed=0
 built=${BUILT:-$out}
 mkdir -p "$built"
 trap 'rm -rf "$out"' EXIT
-[ $# -gt 0 ] || set -- tests/*.c tests/*.cpp
+[ $# -gt 0 ] || set -- tests/*.c tests/*.cpp tests/*.f90
 for source in "$@"; do
     name=$(basename "${source%.*}") compiler=gcc
-    [ "${source##*.}" = c ] || compiler=g++
+    [ "${source##*.}" != cpp ] || compiler=g++
+    [ "${source##*.}" != f90 ] || compiler=gfortran
+    if [ ! -x "$built/$name" ] && ! command -v $compiler > /dev/null; then
+        echo "--    $name: there is no $compiler" && continue
+    fi
     [ -x "$built/$name" ] || $compiler -O2 -g -fopenmp "$source" -o "$built/$name" -lm || exit 1
     [ -z "${ONLY_BUILD:-}" ] || continue
-    line=$(head -1 "$source") && wanted=${line#// } && wanted=${wanted%%:*}
+    line=$(head -1 "$source") && wanted=${line#* } && wanted=${wanted%%:*}
     "$built/$name" > "$out/plain" 2> "$out/plain.err"
     start=$(date +%s%N)
     timeout 25 ./braid "$copies" "$built/$name" > "$out/split" 2> "$out/said"

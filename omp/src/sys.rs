@@ -51,13 +51,18 @@ pub struct Symbol {
     pub at: *mut c_void,
 }
 
-/// The start of dl_phdr_info.
+/// struct dl_phdr_info
 #[repr(C)]
 pub struct Loaded {
     pub base: usize,
     pub name: *const c_char,
     pub parts: *const Part,
     pub count: u16,
+    pub loaded: u64,
+    pub unloaded: u64,
+    pub number: usize,
+    /// Where the calling thread has the variables of this file that each thread has for itself.
+    pub variables: usize,
 }
 
 #[repr(C)]

@@ -10,12 +10,6 @@ use std::hint::black_box;
 
 type Data = *mut c_void;
 
-/// How many threads to ask the real library for: what the program wants, or as many as fit this machine if it
-/// only repeats what it was told.
-fn few(threads: c_uint) -> c_uint {
-    if Some(threads) == region::threads() { 0 } else { threads }
-}
-
 /// An address below which nothing on the stack is the program's, as long as the function that has it runs.
 macro_rules! here {
     () => {{
@@ -31,7 +25,7 @@ pub unsafe extern "C" fn GOMP_parallel(body: Body, data: Data, threads: c_uint, 
         return region::inside(body, data, None);
     }
     region::parallel(body, data, threads, here!(), || {
-        real!(GOMP_parallel: fn(Body, Data, c_uint, c_uint))(body, data, few(threads), flags)
+        real!(GOMP_parallel: fn(Body, Data, c_uint, c_uint))(body, data, region::few(threads), flags)
     });
 }
 
@@ -49,7 +43,7 @@ macro_rules! parallel_loops {
             }
             region::parallel_loop(body, data, threads, turns, here!(), |rest| {
                 let real = real!($name: fn(Body, Data, c_uint, c_long, c_long, c_long, c_long, c_uint));
-                real(body, data, few(threads), rest.start as c_long, end, step, chunk, flags)
+                real(body, data, region::few(threads), rest.start as c_long, end, step, chunk, flags)
             });
         }
     )*};
@@ -73,7 +67,7 @@ macro_rules! parallel_loops_runtime {
             }
             region::parallel_loop(body, data, threads, turns, here!(), |rest| {
                 let real = real!($name: fn(Body, Data, c_uint, c_long, c_long, c_long, c_uint));
-                real(body, data, few(threads), rest.start as c_long, end, step, flags)
+                real(body, data, region::few(threads), rest.start as c_long, end, step, flags)
             });
         }
     )*};
@@ -94,7 +88,8 @@ pub unsafe extern "C" fn GOMP_parallel_sections(
     }
     // The real one can't begin with a later section, so this one has to be undone as a whole if it is not split.
     region::parallel_sections(body, data, threads, turns, here!(), || {
-        real!(GOMP_parallel_sections: fn(Body, Data, c_uint, c_uint, c_uint))(body, data, few(threads), count, flags)
+        let real = real!(GOMP_parallel_sections: fn(Body, Data, c_uint, c_uint, c_uint));
+        real(body, data, region::few(threads), count, flags)
     });
 }
 
