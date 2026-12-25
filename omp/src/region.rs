@@ -428,6 +428,10 @@ unsafe fn whole(
     let done = Undo::open(caller).map_err(Some).and_then(|mut undo| {
         let done = conduct(&mut undo, None);
         undo.close(done.is_ok());
+        chat(|| {
+            let (all, own) = (start.elapsed().as_millis(), undo.alone.as_millis());
+            format!("{} was tried for {all} ms, and its threads ran for {own}", name(body))
+        });
         done.map(|()| undo.shared)
     });
     WHO.store(PROGRAM, Relaxed);

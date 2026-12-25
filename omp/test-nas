@@ -1,5 +1,6 @@
 #!/bin/bash
 # test-nas FOLDER PROGRAM...: runs these of the NAS Parallel Benchmarks split into COPIES. Each checks its own result.
+# With THREADS they have so many, and without as many as Braid thinks best.
 # EP has to be split. Most of the others have only short regions, and it is enough that they come out right and take
 # no more than twice as long.
 set -uo pipefail
@@ -11,7 +12,9 @@ export BRAID_COPIES=${BRAID_COPIES:-processes} BRAID_LOG=1 BRAID_LEAST=${BRAID_L
 seconds() { sed -n 's/.*Time in seconds *= *//p' "$1" | grep . || echo "more than $2"; }
 for name in "$@"; do
     # It has variables for each thread, and enough to do for all copies only if it is told to have more threads.
-    [ "$name" = ep ] && export BRAID_THREADS=$((4 * copies)) || unset BRAID_THREADS
+    threads=${THREADS:-}
+    [ "$name" != ep ] || threads=$((4 * copies))
+    [ -n "$threads" ] && export BRAID_THREADS=$threads || unset BRAID_THREADS
     "./$name" > "$name.alone"
     timeout 100 "$here/braid" "$copies" "./$name" > "$name.split" 2> "$name.said"
     code=$? right=$(grep -a 'Verification  ' "$name.split")
@@ -19,8 +22,16 @@ for name in "$@"; do
     alone=$(seconds "$name.alone" -) time=$(seconds "$name.split" 100)
     echo "$name: ended with $code, ${right##* }, $time s in $copies copies, $alone s with threads," \
         "$(seconds "$name.many" 40) s with $((4 * copies)) threads"
-    grep -ao 'braid: .*' "$name.said" | grep -v 'forked in\|taken as the base' | sort | uniq -c | sort -rn |
+    grep -ao 'braid: .*' "$name.said" | grep -v 'forked in\|taken as the base\|was tried' | sort | uniq -c | sort -rn |
         head -n 12 | cut -c1-200
+    # A region that is over soon is tried a few times and then left to threads.
+    tries=$(grep -ao 'braid: .* was tried for .*' "$name.said" | sed 's/^braid: \([^ ]*\) .*/\1/' | sort | uniq -c |
+        sort -rn | head -n 1)
+    echo "      most often tried: ${tries:-none}"
+    grep -a "${tries##* } was tried" "$name.said" | tail -n 2
+    if [ "$(echo "${tries:-0}" | awk '{ print $1 }')" -gt 10 ]; then
+        echo "WRONG $name: a region was tried again and again" && failed=1
+    fi
     if [ $code != 0 ] || [ "${right##* }" != SUCCESSFUL ]; then echo "WRONG $name" && failed=1; fi
     if awk -v many="$time" -v alone="$alone" 'BEGIN { exit !(many + 0 > 2 * alone + 2) }'; then
         echo "WRONG $name is slow" && failed=1
