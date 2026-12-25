@@ -44,7 +44,10 @@ C++ or Fortran, and splits its long parallel regions over virtax machines. Nothi
 
 The threads of a region become stacks in memory that can stop in one machine and go on in another. If something can't
 be split and stay right, the region is undone and runs with ordinary threads, and Braid says why.
-[omp/README.md](omp/README.md) has how it works, what it can't do, and what others did before.
+
+On three workers with 2 processors each, four known programs were 1.6 to 2.5 times as fast as with threads on one of
+them, with the same results. [omp/README.md](omp/README.md) has the figures, how it works, what it can't do, and what
+others did before.
 
 ## How it works
 

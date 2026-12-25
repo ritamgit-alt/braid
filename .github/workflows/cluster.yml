@@ -9,9 +9,6 @@ on:
     inputs:
       mixed: { type: boolean, default: false }
       omp: { type: boolean, default: false }
-      # A commit whose library is compared with this one's, and the programs for that. All if there are none.
-      other: { type: string, default: '' }
-      programs: { type: string, default: '' }
 permissions:
   contents: read
   actions: read
@@ -41,13 +38,7 @@ jobs:
       - if: inputs.omp
         run: |
           docker run --rm -v "$PWD:/braid" -w /braid rust:1.71-bookworm infra/build-omp "$(id -u)" C
-          if [ -n "${{ inputs.other }}" ]; then
-              git fetch -q --depth 1 origin ${{ inputs.other }} && git worktree add -q --detach other FETCH_HEAD
-              docker run --rm -u "$(id -u)" -e HOME=/tmp -v "$PWD:/braid" -w /braid/other/omp \
-                  rust:1.71-bookworm cargo build --release --offline
-              cp other/omp/target/release/libbraid_omp.so omp/target/release/other.so
-          fi
-          tar -czf linux/omp.tar.gz omp/target/release/*.so -C built programs/{smallpt,XSBench,RSBench,ep}
+          tar -czf linux/omp.tar.gz omp/target/release/libbraid_omp.so -C built programs/{smallpt,XSBench,RSBench,ep}
       - uses: actions/upload-artifact@v4
         with:
           name: linux
@@ -107,7 +98,7 @@ jobs:
               infra/test-mixed
           elif ${{ inputs.omp }}; then
               mkdir built && tar -xzf linux/omp.tar.gz -C built programs && tar -xzf linux/omp.tar.gz omp
-              ROUNDS=${{ inputs.other && 6 || 3 }} PROGRAMS='${{ inputs.programs }}' infra/test-omp-speed
+              infra/test-omp-speed
           else
               FORKS=30 infra/test-fork
           fi

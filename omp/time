@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """time FOLDER COPIES ROUNDS: runs known programs with threads on this machine's processors, and split into copies.
 
-Their results have to be the same. The work is chosen so that each takes about SECONDS with threads. If there is
-another library next to Braid's, named other.so, they are run with that one, too. All take turns.
+Their results have to be the same. The work is chosen so that each takes about SECONDS with threads.
 """
 import os, re, statistics, subprocess, sys, time
 from pathlib import Path
@@ -10,8 +9,6 @@ from pathlib import Path
 folder, copies, rounds = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
 seconds = float(os.environ.get("SECONDS", "40"))
 braid = Path(__file__).with_name("braid")
-libraries = [it for it in map(braid.with_name("target").joinpath, ["release/libbraid_omp.so", "release/other.so"])
-             if it.exists()]
 os.chdir(folder)
 
 # How the amount of work is said, and how much of it to begin with. That of EP is chosen when it is compiled.
@@ -23,13 +20,12 @@ PROGRAMS = {
 }
 
 
-def run(library, name, work):
+def run(before, name, work):
     picture = Path("image.ppm")
     picture.unlink(missing_ok=True)
     start = time.monotonic()
-    more = {"BRAID_LOG": "1", "BRAID_THREADS": str(4 * int(copies)), "BRAID_OMP": str(library)}
-    done = subprocess.run([*([braid, copies] if library else []), f"./{name}", *PROGRAMS[name][0](work)],
-                          capture_output=True, env=os.environ | more)
+    done = subprocess.run([*before, f"./{name}", *PROGRAMS[name][0](work)], capture_output=True,
+                          env=os.environ | {"BRAID_LOG": "1", "BRAID_THREADS": str(4 * int(copies))})
     took = time.monotonic() - start
     # The program may have left the cursor in the middle of a line.
     said = re.findall("braid: .*", done.stderr.decode())
@@ -48,30 +44,20 @@ for name, (_, work) in PROGRAMS.items():
     if len(sys.argv) > 4 and name not in sys.argv[4:]:
         continue
     if work:
-        first = run(None, name, work)[0]
+        first = run([], name, work)[0]
         # Part of it is the start, which is not more with more work.
-        more = run(None, name, 3 * work)[0]
+        more = run([], name, 3 * work)[0]
         work = max(1, round(work * (1 + 2 * (seconds - first) / max(more - first, 0.01))))
-    times, said, results = {it: [] for it in [None, *libraries]}, {}, set()
-    for turn in range(rounds):
-        # What runs second may find servers that are still warm, so the libraries change places.
-        order = [None, *libraries[::-1 if turn % 2 else 1]]
-        for library in order[1 if turn and len(libraries) > 1 else 0:]:
-            took, result, said[library] = run(library, name, work)
-            times[library].append(took)
+    plain, split, results = [], [], set()
+    for _ in range(rounds):
+        for before, times in (([], plain), ([braid, copies], split)):
+            took, result, said = run(before, name, work)
+            times.append(took)
             results.add(result)
-            if len(libraries) > 1:
-                print(f"{name} {took:.1f} s {library and library.stem}", *said[library], sep="\n    ", flush=True)
-    plain = times.pop(None)
-    for library, split in times.items():
-        one, many = statistics.median(plain), statistics.median(split)
-        every = [round(it, 1) for it in plain + split]
-        print(f"{name:9} {one:9.1f} {many:8.1f} {one / many:14.2f}  {every} {library.stem}", flush=True)
-        print("   ", "\n    ".join(said[library]), flush=True)
-        if not any("came home" in line for line in said[library]):
-            print(f"WRONG: {name} was not split")
-            good = False
-    if len(results) > 1:
-        print(f"WRONG: the results of {name} differ: {results}")
+    one, many = statistics.median(plain), statistics.median(split)
+    print(f"{name:9} {one:9.1f} {many:8.1f} {one / many:14.2f}  {[round(it, 1) for it in plain + split]}", flush=True)
+    print("   ", "\n    ".join(said), flush=True)
+    if len(results) > 1 or not any("came home" in line for line in said):
+        print(f"WRONG: {name} was not split, or its results differ: {results}")
         good = False
 sys.exit(not good)

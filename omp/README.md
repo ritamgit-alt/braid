@@ -71,6 +71,27 @@ real threads. Braid says why, and doesn't try that region again:
   it may work by luck. Here each would see the old value.
 - Only x86-64, and only what GCC compiled. Clang and Intel's compiler call another library.
 
+## Speed
+
+Programs as their authors wrote them, on servers of GitHub's with 2 processors each: with 2 threads on one worker, which
+is all that OpenMP can do, and in 6 copies on three workers. More than 3 times as fast is not possible. Measured on
+25 December 2026 with `infra/test-omp-speed`; the results were the same each time.
+
+| Program | 2 threads | 6 copies | Times as fast | What comes home |
+|---|---|---|---|---|
+| RSBench | 41.5 s | 16.5 s | **2.51** | a sum |
+| smallpt | 40.5 s | 19.0 s | **2.14** | a picture, 17 MB |
+| NASA's EP, class C | 54.5 s | 26.9 s | **2.02** | sums |
+| XSBench | 53.8 s | 33.8 s | **1.59** | a sum |
+
+- RSBench and smallpt are medians of 6 runs in copies, and ran once with threads. One of the three workers was 54 ms
+  away from the others. The first run in copies was the slowest: 18.3 and 23.6 s.
+- EP and XSBench are medians of 3 runs, on other servers that were 6 to 34 ms apart. There RSBench had 2.23 and smallpt
+  1.78. So the distance and the servers matter as much as the program.
+- **Where the rest goes:** the copies of smallpt all ended within 0.7 s after the first run. But they began 1.3 to 3.6 s
+  after the fork was asked for, the ones on one worker always last. XSBench's fork took 8.8 s.
+- `BRAID_LOG=1` says for each region how long the fork took, and when each copy worked and on how many pieces.
+
 ## What is new, and what is not
 
 - **CAPE** (Renault, Ha and others, from 2011) also runs OpenMP programs on clusters by fork and merge: it sends
