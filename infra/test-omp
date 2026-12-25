@@ -1,7 +1,8 @@
 #!/bin/bash
 # Runs OpenMP programs, compiled in BUILT as they are, in a virtax machine, and splits them into COPIES machines.
 # Everything has to come out the same as in the one machine, and nothing may be left behind. This is about what is
-# right, not about speed: all of these machines are on one server.
+# right, not about speed: all of these machines are on one server. The kernel in them is virtax's, so this also tests
+# that Braid finds there what it asks a kernel for: which pages were written, and whether the other threads sleep.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 built=${BUILT:-built} copies=${COPIES:-4}
