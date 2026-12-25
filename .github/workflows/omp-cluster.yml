@@ -11,3 +11,6 @@ jobs:
     uses: ./.github/workflows/cluster.yml
     with:
       omp: true
+      # The version before the rewrite, whose speeds were measured on other servers.
+      other: 2b17826c4a2ed2a83f53295111f41042686aa54c
+      programs: smallpt RSBench

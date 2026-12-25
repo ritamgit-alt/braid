@@ -1,7 +1,7 @@
 name: omp
 on:
   push:
-    paths: [omp/**, src/**, .github/workflows/omp.yml]
+    paths: [omp/**, '!omp/README.md', '!omp/time', src/**, .github/workflows/omp.yml]
 permissions:
   contents: read
 concurrency:
