@@ -1,0 +1,12 @@
+#!/bin/bash
+# build-omp USER [CLASS]: builds braid-omp, its tests and the known programs for an older Linux than the servers have,
+# so that they run in a machine with Debian 12. It is for root in rust:1.71-bookworm, and all it makes belongs to USER.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+trap 'chown -R "$1" built omp/target' EXIT
+apt-get -qq update && apt-get -qq install -y gfortran > /dev/null
+mkdir -p built
+(cd omp && cargo build --release --offline)
+BUILT=$PWD/built/tests ONLY_BUILD=1 omp/test
+omp/get-programs built/programs
+omp/get-nas built/programs "${2:-A}" ep

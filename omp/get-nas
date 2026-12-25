@@ -1,0 +1,19 @@
+#!/bin/bash
+# get-nas FOLDER CLASS PROGRAM...: gets the NAS Parallel Benchmarks from NASA, and compiles these as they are.
+# They are written in Fortran, all but one. The class is how much work they have: S, W, A, B, C or D.
+set -euo pipefail
+folder=$1 class=$2
+shift 2
+mkdir -p "$folder" && cd "$folder"
+if [ ! -d nas-source ]; then
+    curl -sSfL --retry 3 --max-time 60 https://www.nas.nasa.gov/assets/nas/npb/NPB3.4.4.tar.gz -o nas.tar.gz
+    echo "1ae219398e02a0a79ad51b7460fcffbf7b5df83a69d5d3d3a9dc2d8acf523549  nas.tar.gz" | sha256sum -c --quiet
+    mkdir nas-source && tar -xzf nas.tar.gz --strip-components=2 -C nas-source NPB3.4.4/NPB3.4-OMP
+    cp nas-source/config/make.def.template nas-source/config/make.def
+    mkdir -p nas-source/bin
+fi
+for name in "$@"; do
+    make -s -C nas-source "$name" "CLASS=$class" > "$name.log" 2>&1 || { tail -n 20 "$name.log"; exit 1; }
+    cp "nas-source/bin/$name.$class.x" "$name"
+done
+ls -l "$@"

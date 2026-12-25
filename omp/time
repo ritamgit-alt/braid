@@ -11,10 +11,11 @@ seconds = float(os.environ.get("SECONDS", "40"))
 braid = Path(__file__).with_name("braid")
 os.chdir(folder)
 
-# How the amount of work is said, and how much of it to begin with.
+# How the amount of work is said, and how much of it to begin with. That of EP is chosen when it is compiled.
 PROGRAMS = {
     "smallpt": (lambda work: [str(4 * work)], 1),
     "RSBench": (lambda work: ["-s", "small", "-m", "event", "-l", str(1000 * work)], 1000),
+    "ep": (lambda work: [], None),
     "XSBench": (lambda work: ["-s", "small", "-m", "event", "-l", str(100 * work)], 30000),
 }
 
@@ -30,7 +31,7 @@ def run(before, name, work):
     said = re.findall("braid: .*", done.stderr.decode())
     if picture.exists():
         return took, (done.returncode, hash(picture.read_bytes())), said
-    found = re.search(rb"Verification checksum: \d+", done.stdout)
+    found = re.search(rb"Verification checksum: \d+|Verification +=.*SUCCESSFUL", done.stdout)
     if not found:
         sys.exit(f"{name} ended with {done.returncode}: {said}")
     # Two of them end with 1 if they don't know the right checksum for this amount of work.
@@ -42,10 +43,11 @@ good = True
 for name, (_, work) in PROGRAMS.items():
     if len(sys.argv) > 4 and name not in sys.argv[4:]:
         continue
-    first = run([], name, work)[0]
-    # Part of it is the start, which is not more with more work.
-    more = run([], name, 3 * work)[0]
-    work = max(1, round(work * (1 + 2 * (seconds - first) / max(more - first, 0.01))))
+    if work:
+        first = run([], name, work)[0]
+        # Part of it is the start, which is not more with more work.
+        more = run([], name, 3 * work)[0]
+        work = max(1, round(work * (1 + 2 * (seconds - first) / max(more - first, 0.01))))
     plain, split, results = [], [], set()
     for _ in range(rounds):
         for before, times in (([], plain), ([braid, copies], split)):

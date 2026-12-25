@@ -37,9 +37,8 @@ jobs:
           mkdir linux && cp python/braid/libbraid.so braidd/target/x86_64-unknown-linux-gnu/release/braidd linux/
       - if: inputs.omp
         run: |
-          docker run --rm -u "$(id -u)" -e HOME=/tmp -v "$PWD:/braid" -w /braid rust:1.71-bookworm sh -c '
-            (cd omp && cargo build --release --offline) && omp/get-programs built/programs'
-          tar -czf linux/omp.tar.gz omp/target/release/libbraid_omp.so -C built programs/smallpt programs/XSBench programs/RSBench
+          docker run --rm -v "$PWD:/braid" -w /braid rust:1.71-bookworm infra/build-omp "$(id -u)" C
+          tar -czf linux/omp.tar.gz omp/target/release/libbraid_omp.so -C built programs/{smallpt,XSBench,RSBench,ep}
       - uses: actions/upload-artifact@v4
         with:
           name: linux

@@ -1,7 +1,7 @@
 #!/bin/sh
 # braid COPIES PROGRAM [ARGUMENTS...]
 #
-# Runs an OpenMP program that GCC compiled, and splits its long parallel loops into that many virtax machines.
+# Runs an OpenMP program that GCC compiled, and splits its long parallel regions into that many virtax machines.
 # With BRAID_LOG=1 it says what it does.
 set -e
 [ $# -ge 2 ] || { sed -n 's/^# \{0,1\}//; 2,5p' "$0" >&2; exit 2; }
@@ -11,4 +11,6 @@ library=${BRAID_OMP:-$here/target/release/libbraid_omp.so}
 BRAID_TEAM=$1
 export BRAID_TEAM
 shift
-LD_PRELOAD=$library${LD_PRELOAD:+:$LD_PRELOAD} exec "$@"
+# The program finds the functions of its libraries now. Otherwise it does at the first call of each and keeps where
+# they are, and when several copies do that they all change the same memory.
+LD_BIND_NOW=1 LD_PRELOAD=$library${LD_PRELOAD:+:$LD_PRELOAD} exec "$@"

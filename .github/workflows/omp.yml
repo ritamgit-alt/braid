@@ -15,6 +15,8 @@ jobs:
         what:
           - omp/test
           - omp/get-programs /tmp/programs && BRAID_COPIES=processes BRAID_LEAST=1 omp/test-programs /tmp/programs
+          - omp/get-nas /tmp/nas A ep cg mg ft && omp/test-nas /tmp/nas ep cg mg ft
+          - omp/get-nas /tmp/nas A lu is sp ua && omp/test-nas /tmp/nas lu is sp ua
           - cd omp && cargo test --release --offline && cargo clippy --offline --all-targets -- -D warnings
     name: ${{ matrix.what }}
     runs-on: ubuntu-24.04

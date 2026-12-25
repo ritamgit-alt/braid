@@ -18,6 +18,6 @@ in_it() { vx machine exec --no-terminal "$machine" --env BRAID_COPIES=machines "
 trap 'echo "== the service said"; infra/on-workers sudo tail -n 60 /var/lib/virtax/services/host/braid/log' ERR
 tar -cz omp/time omp/braid omp/target/release/libbraid_omp.so -C "$built/.." "$(basename "$built")" |
     vx machine exec --no-terminal --input "$machine" -- sh -c 'mkdir /braid && tar -xz -C /braid'
-in_it -- sh -c 'apt-get -qq update && apt-get -qq install -y libgomp1 libstdc++6 python3-minimal > /dev/null'
+in_it -- sh -c 'apt-get -qq update && apt-get -qq install -y libgomp1 libgfortran5 python3-minimal > /dev/null'
 echo "$copies copies on ${#all[@]} workers of $threads processors each"
 in_it -- /braid/omp/time /braid/built/programs "$copies" "$rounds"
