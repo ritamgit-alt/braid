@@ -16,13 +16,28 @@ in_it() { vx machine exec --no-terminal "$machine" --env BRAID_COPIES=machines -
 trap 'echo "== the service said"; infra/on-workers sudo tail -n 60 /var/lib/virtax/services/host/braid/log' ERR
 
 rm -rf "$built"/programs/*-source
-tar -cz omp/test omp/tests omp/braid omp/test-programs omp/target/release/libbraid_omp.so \
+tar -cz omp/test omp/tests omp/test-lost omp/braid omp/test-programs omp/target/release/libbraid_omp.so \
     -C "$built/.." "$(basename "$built")" |
     vx machine exec --no-terminal --input "$machine" -- sh -c 'mkdir /braid && tar -xz -C /braid'
 in_it -- sh -c 'apt-get -qq update && apt-get -qq install -y libgomp1 libstdc++6 libgfortran5 > /dev/null'
 
 echo "== the test programs"
 in_it --env BUILT=/braid/built/tests -- /braid/omp/test
+echo "== a copy's machine is stopped"
+stop_one() {
+    # The program runs with threads first, and forks after that.
+    local copy until=$((SECONDS + 120))
+    while [ $SECONDS -lt $until ]; do
+        copy=$(vx machine list --json |
+            jq -r '.machines[] | select((.name | test("^braid-2-")) and .phase == "running") | .id' | head -n 1)
+        [ -n "$copy" ] && sleep 1 && vx machine stop "$copy" --force --wait > /dev/null && return
+        sleep 0.1
+    done
+    echo "there was no copy to stop" && return 1
+}
+stop_one &
+in_it --env BUILT=/braid/built/tests --env HOW=true --env "WHAT=is made again" -- /braid/omp/test-lost
+wait $!
 echo "== known programs"
 in_it --env BRAID_LEAST=2 -- /braid/omp/test-programs /braid/built/programs
 

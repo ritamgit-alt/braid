@@ -6,6 +6,7 @@ set -u
 cd "$(dirname "$0")"
 export BRAID_COPIES=${BRAID_COPIES:-processes} BRAID_LOG=1 BRAID_LEAST=${BRAID_LEAST:-0.5}
 copies=${COPIES:-4} out=$(mktemp -d) failed=0
+export BRAID_THREADS=${BRAID_THREADS:-$((4 * copies))}
 built=${BUILT:-$out}
 mkdir -p "$built"
 trap 'rm -rf "$out"' EXIT

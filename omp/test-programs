@@ -40,5 +40,5 @@ rm -f image.ppm
 both RSBench -s small -m event -l "${LOOKUPS:-3000000}"
 both XSBench -s small -m event -l "${LOOKUPS_XS:-10000000}"
 # NASA's, from get-nas. It checks its own result.
-[ ! -x ep ] || both ep
+[ ! -x ep ] || BRAID_THREADS=$((4 * copies)) both ep
 exit $failed

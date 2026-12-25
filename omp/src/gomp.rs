@@ -437,7 +437,7 @@ pub unsafe extern "C" fn omp_get_max_threads() -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn omp_get_num_procs() -> c_int {
-    region::threads().map_or_else(|| real!(omp_get_num_procs: fn() -> c_int)(), |threads| threads as c_int)
+    region::processors().map_or_else(|| real!(omp_get_num_procs: fn() -> c_int)(), |count| count as c_int)
 }
 
 #[no_mangle]

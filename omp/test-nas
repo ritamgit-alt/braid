@@ -1,20 +1,30 @@
 #!/bin/bash
 # test-nas FOLDER PROGRAM...: runs these of the NAS Parallel Benchmarks split into COPIES. Each checks its own result.
-# EP has to be split. Most of the others have only short regions, and it is enough that they come out right.
+# EP has to be split. Most of the others have only short regions, and it is enough that they come out right and take
+# no more than twice as long.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$1" || exit 1
 shift
 copies=${COPIES:-4} failed=0
 export BRAID_COPIES=${BRAID_COPIES:-processes} BRAID_LOG=1 BRAID_LEAST=${BRAID_LEAST:-0.5}
+seconds() { sed -n 's/.*Time in seconds *= *//p' "$1" | grep . || echo "more than $2"; }
 for name in "$@"; do
-    alone=$("./$name" | grep -a 'Time in seconds')
-    timeout 200 "$here/braid" "$copies" "./$name" > "$name.split" 2> "$name.said"
-    code=$? right=$(grep -a 'Verification  ' "$name.split") time=$(grep -a 'Time in seconds' "$name.split")
-    echo "$name: ended with $code, ${right##* }, ${time##* } s in $copies copies, ${alone##* } s with threads"
+    # It has variables for each thread, and enough to do for all copies only if it is told to have more threads.
+    [ "$name" = ep ] && export BRAID_THREADS=$((4 * copies)) || unset BRAID_THREADS
+    "./$name" > "$name.alone"
+    timeout 100 "$here/braid" "$copies" "./$name" > "$name.split" 2> "$name.said"
+    code=$? right=$(grep -a 'Verification  ' "$name.split")
+    OMP_NUM_THREADS=$((4 * copies)) timeout 40 "./$name" > "$name.many"
+    alone=$(seconds "$name.alone" -) time=$(seconds "$name.split" 100)
+    echo "$name: ended with $code, ${right##* }, $time s in $copies copies, $alone s with threads," \
+        "$(seconds "$name.many" 40) s with $((4 * copies)) threads"
     grep -ao 'braid: .*' "$name.said" | grep -v 'forked in\|taken as the base' | sort | uniq -c | sort -rn |
         head -n 12 | cut -c1-200
     if [ $code != 0 ] || [ "${right##* }" != SUCCESSFUL ]; then echo "WRONG $name" && failed=1; fi
+    if awk -v many="$time" -v alone="$alone" 'BEGIN { exit !(many + 0 > 2 * alone + 2) }'; then
+        echo "WRONG $name is slow" && failed=1
+    fi
     if [ "$name" = ep ] && ! grep -aq ' came home' ep.said; then echo "WRONG ep was not split" && failed=1; fi
 done
 exit $failed

@@ -58,6 +58,10 @@ real threads. Braid says why, and doesn't try that region again:
   0.1 to 7 s, depending on how much memory has to travel. Programs with thousands of short regions gain nothing.
 - Copies have one processor's worth of work each. Ask for as many as the cluster has processors.
 - The program sees 4 threads for each copy (`BRAID_THREADS`), so that uneven work spreads better.
+- **A program whose threads have variables of their own** (`threadprivate`, `thread_local`) keeps the number of threads
+  that it has without Braid. All of them have to be there in every region, also in those that aren't split, and too
+  many are very slow if they wait for each other. If it could use more copies, Braid says so once, and
+  `BRAID_THREADS` sets the number.
 - Memory that is written takes up to three times its size while a region is split.
 - Programs with threads besides OpenMP's are left alone.
 - Atomic instructions on memory from `malloc` are only allowed if copies touch different numbers. Otherwise the
@@ -80,5 +84,6 @@ real threads. Braid says why, and doesn't try that region again:
 
 `omp/test` runs every program in `tests/` with threads and split, and compares what they print. The first line of each
 says what has to happen: `split`, or the reason why not. `omp/test-programs` does it with known programs from their
-authors, `omp/test-nas` with NASA's benchmarks, `omp/test-lost` kills a copy in the middle, and
-`omp/test-away` has no service to ask. They use processes as copies. `infra/test-omp` runs the same in real virtax machines.
+authors, and `omp/test-nas` with NASA's benchmarks. `omp/test-lost` kills a copy in the middle, and `omp/test-away`
+has no service to ask. On one computer the copies are processes. `infra/test-omp` does most of it in real virtax
+machines.

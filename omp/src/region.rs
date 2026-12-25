@@ -30,7 +30,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::TcpListener;
 use std::os::fd::FromRawFd;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 /// Who answers when the program calls its OpenMP library.
@@ -51,6 +51,9 @@ const AGAIN: u32 = 2;
 static COPIES: AtomicU32 = AtomicU32::new(0);
 /// How many threads the program is told that there are.
 static THREADS: AtomicU32 = AtomicU32::new(0);
+/// Whether the program has as many threads as without Braid, and whether it was said that more would help.
+static AS_IT_IS: AtomicBool = AtomicBool::new(false);
+static HINTED: AtomicBool = AtomicBool::new(false);
 
 /// Where some turns of a loop start and end, as the program counts.
 pub type Turns = (u64, u64);
@@ -236,7 +239,16 @@ pub fn begin() {
     if errors >= 0 {
         ERRORS.store(errors, Relaxed);
     }
-    let threads = number("BRAID_THREADS").unwrap_or(4 * copies).max(copies);
+    let threads = match number("BRAID_THREADS") {
+        Some(threads) => threads.max(copies),
+        // Every one of them has to be there in every region, also in those that run with real threads. That can take
+        // many times as long if they are more than the processors and wait for each other.
+        None if variables::are_there() => {
+            AS_IT_IS.store(true, Relaxed);
+            0
+        }
+        None => 4 * copies,
+    };
     THREADS.store(threads.min(threads::MOST as u32), Relaxed);
     COPIES.store(copies, Relaxed);
 }
@@ -247,7 +259,34 @@ pub fn keep_out() {
 }
 
 pub fn threads() -> Option<u32> {
-    (COPIES.load(Relaxed) > 0).then(|| THREADS.load(Relaxed))
+    (COPIES.load(Relaxed) > 0).then(usual)
+}
+
+/// How many processors the program is told that there are, if that is not the truth.
+pub fn processors() -> Option<u32> {
+    threads().filter(|_| !AS_IT_IS.load(Relaxed))
+}
+
+/// How many threads a region has if it doesn't say so.
+fn usual() -> u32 {
+    if THREADS.load(Relaxed) == 0 {
+        // Not known at the start, as the real library may begin after this one.
+        THREADS.store(unsafe { real!(omp_get_max_threads: fn() -> c_int)() }.max(1) as u32, Relaxed);
+    }
+    THREADS.load(Relaxed)
+}
+
+/// Says once that a long region could be split into more copies.
+fn hint(threads: usize) {
+    let copies = COPIES.load(Relaxed);
+    if AS_IT_IS.load(Relaxed) && threads < copies as usize && !HINTED.swap(true, Relaxed) {
+        say(&format!(
+            "each thread of it has variables of its own, so it has {} threads, as without Braid. BRAID_THREADS={} \
+             gives all {copies} copies something to do, but is slow if its threads often wait for each other",
+            usual(),
+            4 * copies
+        ));
+    }
 }
 
 pub fn set_threads(count: u32) {
@@ -335,6 +374,9 @@ unsafe fn leave_it(body: Body, count: u32, real: impl FnOnce()) {
         let processors = real!(omp_get_num_procs: fn() -> c_int)();
         let known = known(body);
         known.quick = known.vain > 2 || least() > start.elapsed() * processors.max(1) as u32;
+        if !known.quick {
+            hint(count as usize);
+        }
         if let (false, false, Some(why)) = (known.quick, known.said, &known.never) {
             say(&format!("{} runs in one machine: {why}", name(body)));
             known.said = true;
@@ -343,7 +385,7 @@ unsafe fn leave_it(body: Body, count: u32, real: impl FnOnce()) {
 }
 
 fn asked_for(threads: u32) -> u32 {
-    if threads > 0 { threads } else { THREADS.load(Relaxed) }
+    if threads > 0 { threads } else { usual() }
 }
 
 /// How many threads to ask the real library for: what the program wants, or as many as fit this machine if it only
@@ -352,7 +394,7 @@ pub fn few(asked: u32) -> u32 {
     match COPIES.load(Relaxed) {
         0 => asked,
         _ if variables::are_there() => asked_for(asked),
-        _ if asked == THREADS.load(Relaxed) => 0,
+        _ if asked == usual() => 0,
         _ => asked,
     }
 }
@@ -521,6 +563,7 @@ unsafe fn conduct(undo: &mut Undo, mut left: Option<Duration>) -> Result<(), Ref
         if left >= least() && members.len() > 1 && COPIES.load(Relaxed) > 1 {
             let body = state().code.map_or_else(String::new, |code| name(code.0));
             chat(|| format!("{body} would take {:.1} s more alone", left.as_secs_f64()));
+            hint(members.len());
             let start = Instant::now();
             let (copies, changed, worked) = split(job, &members, undo).map_err(Some)?;
             let took = start.elapsed();

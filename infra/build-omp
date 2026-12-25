@@ -7,6 +7,8 @@ trap 'chown -R "$1" built omp/target' EXIT
 apt-get -qq update && apt-get -qq install -y gfortran > /dev/null
 mkdir -p built
 (cd omp && cargo build --release --offline)
-BUILT=$PWD/built/tests ONLY_BUILD=1 omp/test
+export BUILT=$PWD/built/tests ONLY_BUILD=1
+omp/test
+omp/test-lost
 omp/get-programs built/programs
 omp/get-nas built/programs "${2:-A}" ep
