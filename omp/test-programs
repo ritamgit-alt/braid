@@ -36,7 +36,7 @@ result() {
 
 both smallpt "${SAMPLES:-16}"
 # These two know the right checksum only for their own amount of work, and else end with 1.
-rm image.ppm
+rm -f image.ppm
 both RSBench -s small -m event -l "${LOOKUPS:-3000000}"
 both XSBench -s small -m event -l "${LOOKUPS_XS:-10000000}"
 exit $failed

@@ -1,8 +1,9 @@
-//! Runs the parallel loops of an OpenMP program in many virtax machines, without a change to the program.
+//! Runs the parallel regions of an OpenMP program in many virtax machines, without a change to the program.
 //!
 //! The program is started with this library in front of GCC's libgomp, by LD_PRELOAD. When one of its parallel
-//! loops turns out to take long, the machine it runs in is forked. Every copy goes on with the same loop in the
-//! same memory, and at the end their changes are merged. `region` says how, `world` what is merged.
+//! regions turns out to take long, the machine it runs in is forked. Every copy goes on with other threads of the
+//! same region in the same memory, and at the end their changes are merged. `region` says how, `threads` what goes
+//! from one machine to another, `world` what is merged.
 
 #![allow(clippy::missing_safety_doc)]
 
@@ -10,9 +11,9 @@ mod gomp;
 mod heap;
 mod home;
 mod hub;
-mod jump;
 mod region;
 mod sys;
+mod threads;
 mod world;
 mod x86;
 

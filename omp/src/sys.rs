@@ -3,6 +3,9 @@
 use std::ffi::{c_char, c_int, c_short, c_ulong, c_void, CStr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// Asks fcntl for another number of a file, from a given one up, that is closed when a program is started.
+pub const DUPLICATE: c_int = 1030;
+pub const READ: c_int = 1;
 pub const READ_WRITE: c_int = 1 | 2;
 pub const SHARED: c_int = 0x01;
 pub const PRIVATE: c_int = 0x02;
@@ -17,6 +20,9 @@ pub const POLLIN: c_short = 1;
 pub const POLLOUT: c_short = 4;
 pub const SIGKILL: c_int = 9;
 pub const NOHANG: c_int = 1;
+pub const SIGSEGV: c_int = 11;
+pub const SA_SIGINFO: c_int = 4;
+pub const SA_NODEFER: c_int = 0x4000_0000;
 
 /// A type of C whose size is enough to know.
 #[repr(C, align(16))]
@@ -57,6 +63,15 @@ pub struct Part {
     pub align: u64,
 }
 
+/// struct sigaction
+#[repr(C)]
+pub struct Handler {
+    pub handler: usize,
+    pub mask: [u64; 16],
+    pub flags: c_int,
+    pub restorer: usize,
+}
+
 #[repr(C)]
 pub struct Poll {
     pub file: c_int,
@@ -68,6 +83,8 @@ pub type Start = extern "C" fn(*mut c_void) -> *mut c_void;
 
 extern "C" {
     pub fn mmap(at: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
+    pub fn mprotect(at: *mut c_void, len: usize, prot: c_int) -> c_int;
+    pub fn sigaction(signal: c_int, new: *const Handler, old: *mut Handler) -> c_int;
     pub fn madvise(at: *mut c_void, len: usize, advice: c_int) -> c_int;
     pub fn memfd_create(name: *const c_char, flags: u32) -> c_int;
     pub fn fallocate(file: c_int, mode: c_int, at: i64, len: i64) -> c_int;
@@ -85,7 +102,11 @@ extern "C" {
     pub fn waitpid(process: c_int, status: *mut c_int, options: c_int) -> c_int;
     pub fn kill(process: c_int, signal: c_int) -> c_int;
     pub fn _exit(code: c_int) -> !;
+    pub fn dup(file: c_int) -> c_int;
     pub fn dup2(from: c_int, to: c_int) -> c_int;
+    pub fn close(file: c_int) -> c_int;
+    pub fn isatty(file: c_int) -> c_int;
+    pub fn fcntl(file: c_int, what: c_int, ...) -> c_int;
     pub fn fflush(stream: *mut c_void) -> c_int;
     pub fn setvbuf(stream: *mut c_void, buffer: *mut c_char, mode: c_int, len: usize) -> c_int;
     pub fn setsockopt(file: c_int, level: c_int, name: c_int, value: *const c_void, len: u32) -> c_int;

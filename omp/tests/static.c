@@ -5,12 +5,16 @@ double out[N];
 int who[N];
 
 int main(void) {
-    int many = 0;
+    int wrong = 0, threads = 0;
     #pragma omp parallel for
-    for (int i = 0; i < N; i++) out[i] = work(i), who[i] = omp_get_thread_num();
-    for (int i = 1; i < N; i++) many += who[i] != who[i - 1];
+    for (int i = 0; i < N; i++) {
+        out[i] = work(i), who[i] = omp_get_thread_num();
+        if (i == 0) threads = omp_get_num_threads();
+    }
+    for (int i = 1; i < N; i++) wrong += who[i] < who[i - 1];
+    wrong += who[N - 1] != threads - 1;
     #pragma omp parallel for schedule(static, 7) collapse(2)
     for (int i = 0; i < N / 20; i++)
         for (int k = 0; k < 20; k++) out[i * 20 + k] += work(i * k);
-    printf("%lx %s\n", mix(0, out, sizeof out), many > 0 ? "many threads" : "one thread");
+    printf("%lx %d\n", mix(0, out, sizeof out), wrong);
 }

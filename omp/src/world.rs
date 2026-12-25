@@ -157,6 +157,52 @@ pub fn largest_atomic() -> u64 {
     code.map(crate::x86::largest_atomic).max().unwrap_or(1)
 }
 
+/// Bytes as they were, and where.
+pub struct Back {
+    places: Vec<(u64, usize)>,
+    bytes: Vec<u8>,
+}
+
+impl Back {
+    fn new<'a>(runs: impl Iterator<Item = (u64, &'a [u8])>) -> Back {
+        let mut back = Back { places: Vec::new(), bytes: Vec::new() };
+        for (at, bytes) in runs {
+            back.places.push((at, bytes.len()));
+            back.bytes.extend_from_slice(bytes);
+        }
+        back
+    }
+
+    fn runs(&self) -> impl Iterator<Item = (u64, &[u8])> {
+        let mut from = 0;
+        self.places.iter().map(move |(at, len)| {
+            from += len;
+            (*at, &self.bytes[from - len..from])
+        })
+    }
+}
+
+/// Whether the program has variables of which each thread has its own. In a region all threads are the main one.
+pub fn has_thread_variables() -> bool {
+    extern "C" fn each(it: *const Loaded, _: usize, found: *mut c_void) -> c_int {
+        const THREAD_VARIABLES: u32 = 7;
+        let it = unsafe { &*it };
+        let parts = unsafe { slice::from_raw_parts(it.parts, it.count.into()) };
+        let mine = objects().1;
+        let own = parts.iter().any(|part| {
+            let at = it.base + part.at as usize;
+            part.kind == 1 && mine.iter().any(|span| (span.0..span.1).contains(&at))
+        });
+        if own && parts.iter().any(|part| part.kind == THREAD_VARIABLES && part.len > 0) {
+            unsafe { *found.cast::<bool>() = true };
+        }
+        0
+    }
+    let mut found = false;
+    unsafe { dl_iterate_phdr(each, ptr::addr_of_mut!(found).cast()) };
+    found
+}
+
 impl World {
     pub fn new() -> Result<World, String> {
         let file = unsafe { memfd_create(NAME.as_ptr(), 1) };
@@ -188,14 +234,6 @@ impl World {
         if base == self.base.cast() { Ok(()) } else { Err(system("no base of its own")) }
     }
 
-    /// Makes the memory as it is now the base of this copy, once more. What was written still counts as written,
-    /// but it is the same as the base, so only what changes from here on is found.
-    pub fn fix_again(&mut self) -> Result<(), String> {
-        let written = self.written()?;
-        self.keep(&written);
-        Ok(())
-    }
-
     /// Finds the pieces. The kernel knows best what the program has mapped by now.
     fn look(&mut self, caller: usize) -> Result<(), String> {
         let threads = fs::read_dir("/proc/self/task").map_or(0, |all| all.count());
@@ -206,6 +244,7 @@ impl World {
         let mut others = objects().0;
         others.extend(stacks);
         others.extend(EARLY.lock().unwrap().iter());
+        others.push(crate::threads::span());
         others.push(heap::OWN.with(|blocks| (blocks.start & !(PAGE - 1), blocks.end())));
         for place in &heap::TEAM {
             place.with(|blocks| {
@@ -347,13 +386,28 @@ impl World {
         }))
     }
 
-    /// The opposite of what was changed: with it the memory becomes the base again, also from a later one.
-    pub fn way_back(&self) -> Result<Patch, String> {
+    /// What leads from the memory as it is now to the base, also once that is a later one.
+    pub fn way_back(&self) -> Result<Back, String> {
         let written = self.written()?;
-        Ok(Patch::over(0, &self.layout, &written, |place| unsafe {
+        let patch = Patch::over(0, &self.layout, &written, |place| unsafe {
             let base = slice::from_raw_parts(self.base.add(place.start), place.len());
             (slice::from_raw_parts(self.mine(place.start) as *const u8, place.len()), base)
-        }))
+        });
+        Ok(Back::new(patch.runs()))
+    }
+
+    /// What leads back to the base from what it will be with these patches.
+    pub fn before(&self, patches: &[Patch]) -> Back {
+        let base = |at: u64, len| unsafe { slice::from_raw_parts(self.base.add(at as usize), len) };
+        Back::new(patches.iter().flat_map(Patch::runs).map(|(at, bytes)| (at, base(at, bytes.len()))))
+    }
+
+    /// Where the program's global variables are, and what is on the main thread's stack.
+    pub fn guarded(&self) -> Vec<Span> {
+        let own = objects().1;
+        let global = |view: &&View| own.iter().any(|span| span.0 <= view.mine && view.mine < span.1);
+        let stack = (self.stack.0 & !(PAGE - 1), self.stack.1);
+        self.views.iter().filter(global).map(|view| (view.mine, view.mine + view.len)).chain([stack]).collect()
     }
 
     /// Takes in every patch, the program's own among them, or says why that can't be and changes nothing.
@@ -366,20 +420,20 @@ impl World {
         self.undo().map(Ok)
     }
 
-    /// Writes what a patch says into the memory as it is now.
-    pub fn apply(&mut self, patch: &Patch) {
-        for (at, bytes) in patch.runs() {
+    /// Goes a way back that `way_back` or `before` has found. False if some of the memory is not there any more.
+    pub fn go_back(&mut self, back: &Back) -> bool {
+        let there = |(at, bytes): (u64, &[u8])| {
+            let end = at + bytes.len() as u64;
+            self.layout.regions().iter().any(|region| region.at <= at && end <= region.at + region.len)
+        };
+        if !back.runs().all(there) {
+            return false;
+        }
+        for (at, bytes) in back.runs() {
             // A run can go on over the edge of a page, but not over that of a piece.
             unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), self.mine(at as usize) as *mut u8, bytes.len()) };
         }
-    }
-
-    /// Whether a patch keeps to the pieces there are.
-    pub fn fits(&self, patch: &Patch) -> bool {
-        patch.runs().all(|(at, bytes)| {
-            let (at, end) = (at, at + bytes.len() as u64);
-            self.layout.regions().iter().any(|region| region.at <= at && end <= region.at + region.len)
-        })
+        true
     }
 
     /// The most bytes a patch of this memory can take.

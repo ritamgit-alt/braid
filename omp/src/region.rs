@@ -1,20 +1,23 @@
 //! What becomes of a parallel region: whether it is split, and how the pieces come together again.
 //!
-//! A region runs on the main thread alone at first. Most are over in no time, and then nothing else happens. If
-//! it takes longer, the machine forks, and the copies and the program share what is left of it. In the end the
-//! program has everyone's changes in its memory, just as if threads had made them.
+//! All threads of a region run on the program's main thread, one after the other: see `threads`. Most regions are over
+//! in no time, and then nothing else happens. If the first thread takes long, the machine forks. The program and its
+//! copies share what is left: the other threads, or the pieces of the loop that the first one is in. In a copy a
+//! thread runs until it needs the others, because of a barrier, a sum of all threads, or the end of a loop. There
+//! it stops. When all have stopped the program takes in what the copies changed, and their threads as they are.
+//! Those go on in the program, where everyone's changes are now, until the next part that takes long.
 //!
 //! This may go wrong at any point: a copy is lost for good, two copies change the same byte, or the region does
-//! something that can't be done apart, like waiting for the other threads in its middle. Then the memory is set
-//! back to where it was split, and what was left of the region runs with the threads of the program's own OpenMP
-//! library in this one machine, as it would have without Braid. So the result is right either way.
+//! something that can't be done like this. Then the memory is set back to where it was, and the region runs with the
+//! threads of the program's own OpenMP library in this one machine, as it would have without Braid. So the result is
+//! right either way.
 
 use crate::heap::{self, Blocks, BRAID, LATER, MARK, MEMBER, PROGRAM, RESTS, TEAM, WHO};
 use crate::home::{Home, Who};
 use crate::hub::{hub, Board, Done, Piece, Rope};
-use crate::jump::{call, leave, Body};
 use crate::sys;
-use crate::world::{largest_atomic, World};
+use crate::threads::{self, Body, Inner, Stop, Thread};
+use crate::world::{has_thread_variables, largest_atomic, Back, World};
 use braid::Patch;
 use std::cell::UnsafeCell;
 use std::collections::HashMap;
@@ -22,21 +25,21 @@ use std::ffi::{c_int, c_void};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::TcpListener;
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::FromRawFd;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU8, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 /// Who answers when the program calls its OpenMP library.
 static MODE: AtomicU8 = AtomicU8::new(REAL);
 /// The library itself.
 const REAL: u8 = 0;
-/// This, while the program tries how long the region takes.
-const ALONE: u8 = 1;
-/// This, in the program and in every copy, once it is split.
+/// This, in the program, where everyone's changes are.
+const HOME: u8 = 1;
+/// This, in the program and in every copy, while the work is shared.
 const SPLIT: u8 = 2;
 
-/// How long a region is tried.
+/// How long the first thread is in a loop before it is decided what to do with the rest.
 const TRY: Duration = Duration::from_millis(300);
 /// How often in a row a copy that is lost is made again.
 const AGAIN: u32 = 2;
@@ -45,6 +48,9 @@ const AGAIN: u32 = 2;
 static COPIES: AtomicU32 = AtomicU32::new(0);
 /// How many threads the program is told that there are.
 static THREADS: AtomicU32 = AtomicU32::new(0);
+
+/// Where some turns of a loop start and end, as the program counts.
+pub type Turns = (u64, u64);
 
 /// The turns of a loop that are left. Its numbers can be signed or not: they wrap around either way.
 #[derive(Clone, Copy, Debug)]
@@ -72,6 +78,11 @@ impl Loop {
         Loop { start, end, step, chunk: chunk.max(1), count }
     }
 
+    /// How many pieces they are, if each is as small as the program wants.
+    fn pieces(&self) -> u64 {
+        self.count / self.chunk + u64::from(self.count % self.chunk != 0)
+    }
+
     /// Where these turns start and end, as the program counts.
     fn place(&self, (from, to): Piece) -> Piece {
         let at = |turn: u64| self.start.wrapping_add(self.step.wrapping_mul(turn));
@@ -92,53 +103,77 @@ struct Known {
     said: bool,
     /// It was over so soon that it isn't worth a try.
     quick: bool,
+    /// How often it was tried and had too little for machines at any time.
+    vain: u32,
 }
 
-/// What is left of a region, to be shared.
-#[derive(Clone, Copy)]
-enum Rest {
-    /// Turns of its only loop. In it the program is `thread`, and after it all the others up to `end`, for which
-    /// nothing is left.
-    Loop { turns: Loop, thread: u32, end: u32 },
-    /// Threads, from this one to before that one. Each does its whole part, and none needs another.
-    Threads(u32, u32),
-}
-
-impl Rest {
-    fn count(&self) -> u64 {
-        match self {
-            Rest::Loop { turns, .. } => turns.count / turns.chunk + u64::from(turns.count % turns.chunk != 0),
-            Rest::Threads(from, to) => u64::from(to - from),
-        }
+impl Known {
+    fn learn(&mut self, why: Refusal) {
+        self.vain += u32::from(why.is_none());
+        self.never = why;
     }
 }
 
+/// A loop of the region whose pieces are handed out, in the order in which every thread comes to them.
+#[derive(Clone, Copy)]
+struct Place {
+    turns: Loop,
+    /// How many of them were handed out.
+    at: u64,
+    /// What is left is too little to share it.
+    short: bool,
+    /// What its threads do in it that they can't do apart.
+    why: Option<&'static str>,
+}
+
+impl Place {
+    fn new(turns: Loop) -> Place {
+        Place { turns, at: 0, short: false, why: None }
+    }
+}
+
+/// Where the thread that runs took its first piece since it goes on.
+#[derive(Clone, Copy)]
+struct Began {
+    place: usize,
+    at: u64,
+    time: Instant,
+}
+
+/// What is shared.
+#[derive(Clone, Copy)]
+enum Job {
+    /// The pieces of this loop. Every copy has one thread for it.
+    Pieces(usize),
+    /// The threads themselves.
+    Whole,
+}
+
 #[allow(clippy::large_enum_variant)]
-enum Member {
+enum Role {
     Nobody,
     Program { home: Home, made: Vec<u32> },
-    Copy { rope: Rope, number: u32, changed: Option<Patch> },
+    Copy(Rope),
 }
 
 struct State {
     world: Option<World>,
     known: HashMap<usize, Known>,
-    /// The loop of this region, and how far it is.
-    turns: Option<Loop>,
-    at: u64,
-    since: Instant,
-    /// The numbers the program's code gets when it asks: which thread this is, and of how many.
-    me: u32,
-    threads: u32,
-    member: Member,
-    /// Whether the region is nothing but its loop, so that it is in it from the start.
-    only: bool,
-    /// Whether this thread is in its loop, or behind it.
-    entered: bool,
-    /// Whether the region can be left in the middle, as the memory can be set back.
-    safe: bool,
-    /// All of the loop is done. What comes now is done in turns, so there is nothing to wait for.
-    last: bool,
+    /// The region's code, and what it is called with.
+    code: Option<(Body, *mut c_void)>,
+    threads: Vec<Thread>,
+    /// Which of them runs.
+    now: usize,
+    places: Vec<Place>,
+    /// The loop whose pieces are shared with copies.
+    shared: Option<usize>,
+    began: Option<Began>,
+    /// How many single sections were begun, and what the last one gives to all.
+    singles: u32,
+    single: usize,
+    /// Whether all that the region did can still be undone.
+    undoable: bool,
+    role: Role,
     why: String,
 }
 
@@ -147,22 +182,28 @@ struct Main(UnsafeCell<Option<State>>);
 unsafe impl Sync for Main {}
 static STATE: Main = Main(UnsafeCell::new(None));
 
+/// Each use takes it anew, as another thread may have changed it since the last one stopped.
 fn state() -> &'static mut State {
     unsafe { &mut *STATE.0.get() }.get_or_insert_with(|| State {
         world: None,
         known: HashMap::new(),
-        turns: None,
-        at: 0,
-        since: Instant::now(),
-        me: 0,
-        threads: 1,
-        member: Member::Nobody,
-        only: false,
-        entered: false,
-        safe: false,
-        last: false,
+        code: None,
+        threads: Vec::new(),
+        now: 0,
+        places: Vec::new(),
+        shared: None,
+        began: None,
+        singles: 0,
+        single: 0,
+        undoable: false,
+        role: Role::Nobody,
         why: String::new(),
     })
+}
+
+fn thread() -> &'static mut Thread {
+    let state = state();
+    &mut state.threads[state.now]
 }
 
 fn number(name: &str) -> Option<u32> {
@@ -175,7 +216,15 @@ pub fn begin() {
     if copies < 2 || !heap::reserve() {
         return;
     }
-    THREADS.store(number("BRAID_THREADS").unwrap_or(4 * copies).max(copies), Relaxed);
+    // Otherwise it would take one with its first output, maybe in the middle of what is undone later.
+    listen(unsafe { sys::isatty(1) } == 1);
+    // A high number, so that the program's files get those that they have without Braid.
+    let errors = unsafe { sys::fcntl(2, sys::DUPLICATE, 200) };
+    if errors >= 0 {
+        ERRORS.store(errors, Relaxed);
+    }
+    let threads = number("BRAID_THREADS").unwrap_or(4 * copies).max(copies);
+    THREADS.store(threads.min(threads::MOST as u32), Relaxed);
     COPIES.store(copies, Relaxed);
 }
 
@@ -198,13 +247,16 @@ pub fn is_real() -> bool {
     MODE.load(Relaxed) == REAL
 }
 
-/// Which thread this is, and of how many, while the region is not left to the real library.
-pub fn place() -> (u32, u32) {
-    (state().me, state().threads)
+/// Whether the work is shared at the moment, so that this may be a copy.
+pub fn is_split() -> bool {
+    MODE.load(Relaxed) == SPLIT
 }
 
+/// The standard error as it was when the program began. What goes to the usual one can be undone.
+static ERRORS: AtomicI32 = AtomicI32::new(2);
+
 fn say(text: &str) {
-    eprintln!("braid: {text}");
+    write_to(ERRORS.load(Relaxed), format!("braid: {text}\n").as_bytes());
 }
 
 fn chat(text: impl FnOnce() -> String) {
@@ -219,26 +271,27 @@ fn name(body: Body) -> String {
     name.unwrap_or_else(|| format!("{file}, region at {:#x}", body as usize))
 }
 
-/// The least time a region has to have left to be split.
+/// The least time that has to be left to share it.
 fn least() -> Duration {
     let said = std::env::var("BRAID_LEAST").ok().and_then(|text| text.parse().ok());
     said.map_or(Duration::from_secs(3), Duration::from_secs_f64)
 }
 
-fn try_it(body: Body) -> bool {
-    if COPIES.load(Relaxed) < 2 || !is_real() || unsafe { sys::pthread_self() } as usize != heap::MAIN.load(Relaxed) {
-        return false;
-    }
+fn is_main() -> bool {
+    heap::MAIN.load(Relaxed) == unsafe { sys::pthread_self() } as usize
+}
+
+fn try_it(body: Body, threads: u32) -> bool {
+    let good = COPIES.load(Relaxed) >= 2 && is_real() && is_main() && (2..=threads::MOST as u32).contains(&threads);
     // A region inside of one that runs with threads is theirs.
-    if unsafe { crate::real!(omp_in_parallel: fn() -> c_int)() } != 0 {
+    if !good || unsafe { crate::real!(omp_in_parallel: fn() -> c_int)() } != 0 {
         return false;
     }
     state().known.get(&(body as usize)).map_or(true, |known| known.never.is_none() && !known.quick)
 }
 
-/// Remembers that a region can't be split.
-fn never(body: Body, why: String) {
-    state().known.entry(body as usize).or_default().never = Some(why);
+fn known(body: Body) -> &'static mut Known {
+    state().known.entry(body as usize).or_default()
 }
 
 /// Leaves it to the real library, and sees if it takes long enough to try it next time. If it does and can't be
@@ -246,11 +299,11 @@ fn never(body: Body, why: String) {
 fn leave_it(body: Body, real: impl FnOnce()) {
     let start = Instant::now();
     real();
-    if COPIES.load(Relaxed) > 0 && is_real() && unsafe { sys::pthread_self() } as usize == heap::MAIN.load(Relaxed) {
-        let known = state().known.entry(body as usize).or_default();
+    if COPIES.load(Relaxed) > 0 && is_real() && is_main() {
         // With a thread on each processor. If they were fewer it was less, and the next try finds out.
         let processors = unsafe { crate::real!(omp_get_num_procs: fn() -> c_int)() };
-        known.quick = least() > start.elapsed() * processors.max(1) as u32;
+        let known = known(body);
+        known.quick = known.vain > 2 || least() > start.elapsed() * processors.max(1) as u32;
         if let (false, false, Some(why)) = (known.quick, known.said, &known.never) {
             say(&format!("{} runs in one machine: {why}", name(body)));
             known.said = true;
@@ -258,288 +311,377 @@ fn leave_it(body: Body, real: impl FnOnce()) {
     }
 }
 
-/// `parallel for` with a loop whose pieces are handed out. `real` runs what is left of the loop with threads.
+fn asked_for(threads: u32) -> u32 {
+    if threads > 0 { threads } else { THREADS.load(Relaxed) }
+}
+
+/// Why something is not done. None if it is only not worth it.
+type Refusal = Option<String>;
+
+/// A parallel region. `real` runs it with threads.
+pub unsafe fn parallel(body: Body, data: *mut c_void, asked: u32, caller: usize, real: impl FnOnce()) {
+    whole(body, data, asked, None, caller, real);
+}
+
+/// One that is nothing but sections, of which `turns` has the numbers.
+pub unsafe fn parallel_sections(
+    body: Body, data: *mut c_void, asked: u32, turns: Loop, caller: usize, real: impl FnOnce(),
+) {
+    whole(body, data, asked, Some(turns), caller, real);
+}
+
+unsafe fn whole(
+    body: Body, data: *mut c_void, asked: u32, turns: Option<Loop>, caller: usize, real: impl FnOnce(),
+) {
+    let count = asked_for(asked);
+    if !try_it(body, count) {
+        return leave_it(body, real);
+    }
+    WHO.store(BRAID, Relaxed);
+    assemble(body, data, count, turns);
+    let start = Instant::now();
+    let done = Undo::open(caller).map_err(Some).and_then(|mut undo| {
+        let done = conduct(&mut undo, None);
+        undo.close(done.is_ok());
+        done.map(|()| undo.shared)
+    });
+    WHO.store(PROGRAM, Relaxed);
+    match done {
+        Ok(shared) => known(body).quick = shared.is_zero() && start.elapsed() < TRY / 2,
+        Err(why) => {
+            known(body).learn(why);
+            leave_it(body, real);
+        }
+    }
+}
+
+/// A parallel region that is nothing but a loop whose pieces are handed out. `real` runs what is left of it with
+/// threads, so the first thread can begin before the memory is looked at.
 pub unsafe fn parallel_loop(
     body: Body, data: *mut c_void, asked: u32, turns: Loop, caller: usize, real: impl FnOnce(Loop),
 ) {
-    if !try_it(body) {
+    let count = asked_for(asked);
+    if !try_it(body, count) {
         return leave_it(body, || real(turns));
     }
-    let state = state();
-    let threads = if asked > 0 { asked } else { THREADS.load(Relaxed) };
-    (state.turns, state.at, state.since) = (Some(turns), 0, Instant::now());
-    (state.me, state.threads, state.last) = (0, threads, false);
-    (state.only, state.entered, state.safe) = (true, true, false);
-    state.why.clear();
-    MODE.store(ALONE, Relaxed);
-    // As thread 0, which happens to be the first and to stop early. Its part is then done, sums and all.
-    body(data);
-    MODE.store(REAL, Relaxed);
-    let state = self::state();
-    let (took, rest) = (state.since.elapsed(), turns.after(state.at));
+    assemble(body, data, count, Some(turns));
+    let start = Instant::now();
+    go_on(0, HOME, PROGRAM);
+    let place = state().places[0];
+    let rest = turns.after(place.at);
     if rest.count == 0 {
-        state.known.entry(body as usize).or_default().quick = took < TRY / 2;
+        known(body).quick = start.elapsed() < TRY / 2;
         return;
     }
-    if !state.why.is_empty() {
-        never(body, state.why.clone());
-        return leave_it(body, || real(rest));
-    }
-    let left = took.mul_f64(rest.count as f64 / state.at as f64);
-    if left < least() {
-        return real(rest);
-    }
-    let copies = COPIES.load(Relaxed).min(threads);
-    chat(|| format!("{} would take {:.1} s more alone", name(body), left.as_secs_f64()));
-    if copies < 2 || !split(body, data, Rest::Loop { turns: rest, thread: 0, end: 1 }, copies, caller) {
+    let done = match (place.why, state().left_of_loop(0)) {
+        (Some(what), _) => Err(Some(format!("it uses {what} in its loop"))),
+        (None, left) if left < least() => Err(None),
+        (None, left) => {
+            WHO.store(BRAID, Relaxed);
+            let done = Undo::open(caller).map_err(Some).and_then(|mut undo| {
+                let done = conduct(&mut undo, Some(left));
+                undo.close(done.is_ok());
+                done
+            });
+            WHO.store(PROGRAM, Relaxed);
+            done
+        }
+    };
+    if let Err(why) = done {
+        known(body).learn(why);
+        // The first thread is out of the loop, and does what comes after it.
+        state().places[0].at = turns.count;
+        go_on(0, HOME, PROGRAM);
         leave_it(body, || real(rest));
     }
 }
 
-/// Any other parallel region. The compiler shares out the loops in it by the number of each thread, or asks for
-/// pieces of a loop. `real` runs all of it with threads.
-pub unsafe fn parallel(body: Body, data: *mut c_void, asked: u32, caller: usize, real: impl FnOnce()) {
-    if !try_it(body) {
-        return leave_it(body, real);
-    }
-    let threads = if asked > 0 { asked } else { THREADS.load(Relaxed) };
-    if threads < 3 {
-        return leave_it(body, real);
-    }
-    WHO.store(BRAID, Relaxed);
-    state().only = false;
-    let tried = try_first(body, data, threads, caller);
-    let left = match tried {
-        Ok(Some((rest, undo))) => {
-            let copies = COPIES.load(Relaxed).min(threads - 1);
-            let good = split(body, data, rest, copies, caller);
-            WHO.store(BRAID, Relaxed);
-            let done = undo.close(good);
-            WHO.store(PROGRAM, Relaxed);
-            if let Err(why) = done {
-                say(&format!("{} can't go on, as its memory can't be set back: {why}", name(body)));
-                sys::_exit(70);
-            }
-            !good
-        }
-        Ok(None) => false,
-        Err(why) => {
-            WHO.store(PROGRAM, Relaxed);
-            if let Some(why) = why {
-                never(body, why);
-            }
-            true
-        }
-    };
-    WHO.store(PROGRAM, Relaxed);
-    if left {
-        leave_it(body, real);
-    }
-}
-
-/// Runs the first thread's part. If much is left, it says what, and how to undo that part. Otherwise either all is
-/// done, or nothing has happened and it says why, if that is for good.
-unsafe fn try_first(
-    body: Body, data: *mut c_void, threads: u32, caller: usize,
-) -> Result<Option<(Rest, Undo)>, Option<String>> {
+fn assemble(body: Body, data: *mut c_void, count: u32, turns: Option<Loop>) {
     let state = state();
-    if state.world.is_none() {
-        state.world = Some(World::new()?);
-    }
-    state.world.as_mut().unwrap().settle(caller)?;
-    let mut undo = Undo::open();
-    (state.turns, state.at, state.since) = (None, 0, Instant::now());
-    (state.me, state.threads, state.last) = (0, threads, false);
+    state.code = Some((body, data));
+    state.threads = (0..count).map(|number| Thread::new(number, u32::from(turns.is_some()))).collect();
+    state.places = turns.map(Place::new).into_iter().collect();
+    (state.singles, state.single, state.undoable) = (0, 0, false);
     state.why.clear();
-    let mut good = work(body, data, ALONE, 0);
-    let state = self::state();
-    let took = state.since.elapsed();
-    let copies = COPIES.load(Relaxed).min(threads - 1);
-    let (rest, left) = match state.turns.map(|turns| (turns, turns.after(state.at))) {
-        Some((_, turns)) if turns.count > 0 => {
-            let left = took.mul_f64(turns.count as f64 / state.at.max(1) as f64);
-            (Rest::Loop { turns, thread: copies, end: threads }, left)
-        }
-        // The loop is done, so there is little left for the others.
-        Some(_) => (Rest::Threads(1, threads), Duration::ZERO),
-        None => (Rest::Threads(1, threads), took * (threads - 1)),
-    };
-    if good && left >= least() {
-        chat(|| format!("{} would take {:.1} s more alone", name(body), left.as_secs_f64()));
-        undo.back = Some(state.world.as_ref().unwrap().way_back()?);
-        return Ok(Some((rest, undo)));
-    }
-    // So little that threads would not help.
-    if good && left < TRY / 6 {
-        for thread in 1..threads {
-            self::state().me = thread;
-            good = good && work(body, data, ALONE, 0);
-        }
-        if good {
-            self::state().known.entry(body as usize).or_default().quick = true;
-            undo.close(true)?;
-            return Ok(None);
-        }
-    }
-    let why = self::state().why.clone();
-    undo.close(false)?;
-    Err((!good).then_some(why))
 }
 
-/// How the program's memory gets back to where it was when this was opened. Until it is closed the C library's
-/// malloc rests.
-struct Undo {
-    before: Blocks,
-    mark: usize,
-    /// What the program wanted to free before.
-    later: Vec<usize>,
-    /// If the base was taken anew since: what leads from there to the one before.
-    back: Option<Patch>,
-}
-
-impl Undo {
-    fn open() -> Undo {
-        let before = TEAM[0].with(|blocks| *blocks);
-        RESTS.store(true, Relaxed);
-        let mark = MARK.swap(before.used, Relaxed);
-        Undo { before, mark, later: std::mem::take(&mut *LATER.lock().unwrap()), back: None }
-    }
-
-    /// The memory stays as it is now if all went well, and becomes what it was if not.
-    fn close(mut self, good: bool) -> Result<(), String> {
-        let new = std::mem::replace(&mut *LATER.lock().unwrap(), std::mem::take(&mut self.later));
-        MARK.store(self.mark, Relaxed);
-        // The first one that was opened is the last one to be closed.
-        RESTS.store(self.mark != 0, Relaxed);
-        if good {
-            if self.mark == 0 {
-                heap::catch_up(new);
-            } else {
-                LATER.lock().unwrap().extend(new);
-            }
-            return Ok(());
-        }
-        TEAM[0].with(|blocks| *blocks = self.before);
-        let world = state().world.as_mut().unwrap();
-        world.undo()?;
-        if let Some(back) = self.back {
-            if !world.fits(&back) {
-                return Err("some of it is not there any more".into());
-            }
-            world.apply(&back);
-        }
-        Ok(())
-    }
-}
-
-/// A loop in a region begins for this thread. Its first piece, if there is any.
-pub unsafe fn enter(turns: Loop) -> Option<Piece> {
+/// Lets a thread go on until it stops.
+unsafe fn go_on(index: usize, mode: u8, who: u32) -> Stop {
     let state = state();
-    if !state.last {
-        let more = state.entered;
-        state.entered = true;
-        match state.turns {
-            _ if more => stop_or_note("more than one loop"),
-            None if MODE.load(Relaxed) == ALONE && state.me == 0 => state.turns = Some(turns),
-            None => stop_or_note("a loop that only some threads have"),
-            Some(_) => {}
+    let (body, data) = state.code.expect("there is no region");
+    (state.now, state.began) = (index, None);
+    let thread: *mut Thread = &mut state.threads[index];
+    MODE.store(mode, Relaxed);
+    let before = WHO.swap(who, Relaxed);
+    (*thread).go_on(body, data);
+    WHO.store(before, Relaxed);
+    MODE.store(REAL, Relaxed);
+    self::state().threads[index].stop
+}
+
+/// Brings all threads to the end of the region. `left` is how much there is to do for the first one, if it was tried
+/// already.
+unsafe fn conduct(undo: &mut Undo, mut left: Option<Duration>) -> Result<(), Refusal> {
+    loop {
+        let threads = &mut state().threads;
+        // First what has to be done here, so that these can go on with the others.
+        let order = [Stop::Home, Stop::New, Stop::Free, Stop::Loop];
+        let ready = |stop: Stop| threads.iter().enumerate().filter(move |it| it.1.stop == stop).map(|it| it.0);
+        let ready: Vec<usize> = order.into_iter().flat_map(ready).collect();
+        let Some((first, others)) = ready.split_first() else {
+            // Nobody can go on, so all have come to the barrier, or to the end.
+            let waiting: Vec<_> = threads.iter_mut().filter(|it| it.stop == Stop::Barrier).collect();
+            if waiting.is_empty() {
+                return Ok(());
+            }
+            waiting.into_iter().for_each(|it| it.stop = Stop::Free);
+            continue;
+        };
+        let (first, before) = (*first, threads[*first].stop);
+        let others = |stop| others.iter().copied().filter(move |index| state().threads[*index].stop == stop);
+        let start = Instant::now();
+        let stop = if left.is_some() { Stop::Loop } else { go_on(first, HOME, MEMBER) };
+        let took = start.elapsed();
+        undo.alone += took;
+        let (job, members, left) = match stop {
+            Stop::Failed => return Err(Some(std::mem::take(&mut state().why))),
+            Stop::Loop if others(Stop::Home).next().is_some() => continue,
+            Stop::Loop => {
+                let place = state().threads[first].place();
+                if let Some(what) = state().places[place].why {
+                    return Err(Some(format!("it uses {what} in its loop")));
+                }
+                let left = left.take().unwrap_or_else(|| state().left_of_loop(place));
+                (Job::Pieces(place), [first].into_iter().chain(ready[1..].iter().copied()).collect(), left)
+            }
+            // As far as anyone knows the others have as much to do up to there.
+            _ => {
+                let members: Vec<usize> = others(before).collect();
+                let left = took * members.len() as u32;
+                (Job::Whole, members, left)
+            }
+        };
+        if left >= least() && members.len() > 1 && COPIES.load(Relaxed) > 1 {
+            if before == Stop::Home && matches!(job, Job::Whole) {
+                return Err(Some("its threads have much to do after what only one can do at a time".into()));
+            }
+            let body = state().code.map_or_else(String::new, |code| name(code.0));
+            chat(|| format!("{body} would take {:.1} s more alone", left.as_secs_f64()));
+            let start = Instant::now();
+            let (copies, changed) = split(job, &members, undo).map_err(Some)?;
+            let took = start.elapsed();
+            undo.shared += took;
+            let took = took.as_secs_f64();
+            chat(|| format!("{body} ran in {copies} copies for {took:.1} s, and {changed} bytes came home"));
+            continue;
         }
+        if let Job::Pieces(place) = job {
+            state().places[place].short = true;
+        }
+        // One thread at a time is slower than all in one machine, so that must not go on for long. The first time
+        // there is too little for machines nothing much is lost.
+        if undo.shared.is_zero() && (left > TRY / 6 || undo.alone > TRY) {
+            return Err(None);
+        }
+        if undo.alone > TRY + undo.shared {
+            return Err(Some("too much of it can't be done by all threads at the same time".into()));
+        }
+    }
+}
+
+impl State {
+    /// How long the thread that was just in this loop would need for the rest.
+    fn left_of_loop(&self, place: usize) -> Duration {
+        let (Some(began), Place { turns, at, .. }) = (self.began, self.places[place]) else { return Duration::ZERO };
+        let done = (at - began.at).max(1);
+        began.time.elapsed().mul_f64((turns.count - at) as f64 / done as f64)
+    }
+
+    /// Whether the thread that runs has a piece of the loop that it came to last.
+    fn is_in_loop(&self) -> bool {
+        self.began.map_or(false, |began| began.place == self.threads[self.now].place())
+    }
+}
+
+/// Stops the thread that runs. It returns when the thread goes on.
+unsafe fn stop(why: Stop) {
+    Thread::stop(thread(), why);
+}
+
+unsafe fn fail(why: String) -> ! {
+    state().why = why;
+    stop(Stop::Failed);
+    unreachable!("a thread that failed goes on")
+}
+
+/// Here the code of a region ends for a thread.
+pub unsafe fn end() -> ! {
+    stop(Stop::Done);
+    unreachable!("a thread goes on after its end")
+}
+
+/// The next instruction changes a number of all threads, so the thread waits until it is at home. False in a loop
+/// that is shared: there it goes on, and in the end it shows whether others have changed the same number.
+pub unsafe fn stop_at_atomic() -> bool {
+    let waits = !state().is_in_loop();
+    if waits {
+        stop(Stop::Home);
+    }
+    waits
+}
+
+/// Which thread this is, and of how many, while the region is not left to the real library.
+pub fn place() -> (u32, u32) {
+    let thread = thread();
+    if thread.inner.depth > 0 { (0, 1) } else { (thread.number, state().threads.len() as u32) }
+}
+
+/// A loop whose pieces are handed out begins for this thread. Its first piece, if there is any.
+pub unsafe fn enter(turns: Loop) -> Option<Piece> {
+    let thread = thread();
+    if thread.inner.depth > 0 {
+        thread.inner = Inner { open: turns.count > 0, start: turns.start, end: turns.end, ..thread.inner };
+        return next();
+    }
+    thread.loops += 1;
+    let place = thread.place();
+    while place >= state().places.len() && is_split() {
+        // Nobody was here yet, so nobody shares it out.
+        stop(Stop::Home);
+    }
+    if place >= state().places.len() {
+        state().places.push(Place::new(turns));
     }
     next()
 }
 
-/// The next piece of the region's loop, or None once there is no more for this thread.
+/// The next piece of the loop that this thread is in, or None once there is no more.
 pub unsafe fn next() -> Option<Piece> {
-    let state = state();
-    let turns = state.turns?;
-    if MODE.load(Relaxed) == ALONE {
-        if state.at == turns.count || (state.at > 0 && state.since.elapsed() >= TRY) {
-            state.last = true;
+    loop {
+        let (thread, state) = (thread(), state());
+        if thread.inner.depth > 0 {
+            return std::mem::take(&mut thread.inner.open).then_some((thread.inner.start, thread.inner.end));
+        }
+        let index = thread.place();
+        let place = state.places.get_mut(index)?;
+        let turns = place.turns;
+        if is_split() && state.shared == Some(index) {
+            state.began.get_or_insert_with(|| Began { place: index, at: 0, time: Instant::now() });
+            let who = WHO.swap(BRAID, Relaxed);
+            let piece = state.take();
+            WHO.store(who, Relaxed);
+            match piece {
+                Ok(Some((from, to))) => {
+                    return Some(turns.place((from * turns.chunk, turns.count.min(to * turns.chunk))));
+                }
+                // What comes after the loop needs what all threads did in it.
+                Ok(None) => stop(Stop::Loop),
+                Err(why) => fail(why),
+            }
+            continue;
+        }
+        if place.at == turns.count {
+            state.began = None;
             return None;
         }
-        let piece = (state.at, turns.count.min(state.at + turns.chunk));
-        state.at = piece.1;
+        if is_split() {
+            stop(Stop::Home);
+            continue;
+        }
+        let began = match state.began {
+            Some(began) if began.place == index => began,
+            _ => Began { place: index, at: place.at, time: Instant::now() },
+        };
+        state.began = Some(began);
+        if place.at > began.at && !place.short && began.time.elapsed() >= TRY {
+            stop(Stop::Loop);
+            // Whoever let it go on did not find a better way.
+            continue;
+        }
+        let piece = (place.at, turns.count.min(place.at + turns.chunk));
+        place.at = piece.1;
         return Some(turns.place(piece));
     }
-    if state.last {
-        return None;
+}
+
+/// This thread waits for all others.
+pub unsafe fn barrier() {
+    if thread().inner.depth == 0 {
+        stop(Stop::Barrier);
     }
-    let who = WHO.swap(BRAID, Relaxed);
-    let piece = state.take();
-    WHO.store(who, Relaxed);
-    match piece {
-        Ok(piece) => {
-            piece.map(|(from, to)| turns.place((from * turns.chunk, turns.count.min(to * turns.chunk))))
+}
+
+/// This thread does something that only one can do at a time. At home that is so, as one runs at a time there.
+pub unsafe fn one_at_a_time(what: &'static str) {
+    while is_split() {
+        if state().is_in_loop() {
+            fail(format!("it uses {what} in its loop"));
         }
-        Err(why) => give_up(why),
+        stop(Stop::Home);
     }
-}
-
-/// The region does something for which its threads need each other.
-pub unsafe fn together(what: &str) {
     let state = state();
-    if !state.last {
-        stop_or_note(what);
+    if state.is_in_loop() {
+        let place = thread().place();
+        state.places[place].why.get_or_insert(what);
     }
 }
 
-/// One thread alone can do it, but copies can't.
-unsafe fn stop_or_note(what: &str) {
-    let state = state();
-    let why = format!("it uses {what}");
-    if MODE.load(Relaxed) == SPLIT || state.safe {
-        give_up(why);
+/// The region does something for which there have to be real threads. Where it can't be undone any more one thread
+/// does it alone, as the real library has it outside of a region.
+pub unsafe fn with_threads<T>(what: &'static str, real: impl FnOnce() -> T) -> T {
+    if state().undoable || is_split() {
+        fail(format!("it uses {what}"));
     }
-    if state.why.is_empty() {
-        state.why = why;
+    one_at_a_time(what);
+    MODE.store(REAL, Relaxed);
+    let done = real();
+    MODE.store(HOME, Relaxed);
+    done
+}
+
+/// A lock is held by a thread that can't go on before this one does.
+pub unsafe fn is_locked() -> ! {
+    fail("a thread stops while it holds a lock".into())
+}
+
+/// Whether this thread is the one for a section that only one does.
+pub unsafe fn single() -> bool {
+    if thread().inner.depth > 0 {
+        return true;
     }
+    one_at_a_time("a single section");
+    let (thread, state) = (thread(), state());
+    thread.singles += 1;
+    let first = thread.singles > state.singles;
+    state.singles = state.singles.max(thread.singles);
+    first
 }
 
-/// The same for what can't be done in the end either.
-pub unsafe fn never_apart(what: &str) {
-    // Only the program has everyone's changes there.
-    state().last &= matches!(state().member, Member::Program { .. });
-    together(what);
+/// What the thread that did a single section gives to all others.
+pub fn give(data: usize) {
+    state().single = data;
 }
 
-unsafe fn give_up(why: String) -> ! {
-    state().why = why;
-    leave()
+pub fn given() -> usize {
+    state().single
 }
 
-/// Forks, does this one's share, and brings all together. False if it had to be undone.
-unsafe fn split(body: Body, data: *mut c_void, rest: Rest, copies: u32, caller: usize) -> bool {
-    WHO.store(BRAID, Relaxed);
-    let start = Instant::now();
-    let done = try_split(body, data, rest, copies, caller);
-    WHO.store(PROGRAM, Relaxed);
-    let state = state();
-    state.member = Member::Nobody;
-    match done {
-        Ok(changed) => chat(|| {
-            let (name, took) = (name(body), start.elapsed().as_secs_f64());
-            format!("{name} ran in {copies} copies for {took:.1} s, and {changed} bytes came home")
-        }),
-        Err(why) => never(body, why),
-    }
-    state.why.is_empty()
+/// A region inside of this one. It has one thread, as OpenMP has it if nobody asks for more.
+pub unsafe fn inside(body: Body, data: *mut c_void, turns: Option<Loop>) {
+    let before = thread().inner;
+    let (open, start, end) = turns.map_or((false, 0, 0), |it| (it.count > 0, it.start, it.end));
+    thread().inner = Inner { depth: before.depth + 1, open, start, end };
+    body(data);
+    thread().inner = before;
 }
 
-unsafe fn try_split(
-    body: Body, data: *mut c_void, rest: Rest, copies: u32, caller: usize,
-) -> Result<usize, String> {
-    let state = state();
-    state.why = "it could not be split".into();
-    // What is still to be written would be written by every copy.
-    sys::fflush(null_mut());
+/// Shares the work with copies, and brings all together. Returns how many there were and how much they changed.
+unsafe fn split(job: Job, members: &[usize], undo: &mut Undo) -> Result<(u32, usize), String> {
     let hub = hub();
-    if state.world.is_none() {
-        state.world = Some(World::new()?);
-    }
     let start = Instant::now();
-    let world = state.world.as_mut().unwrap();
-    world.settle(caller)?;
+    undo.settle()?;
     chat(|| format!("its memory was taken as the base in {} ms", start.elapsed().as_millis()));
+    let copies = COPIES.load(Relaxed).min(members.len() as u32);
     let mut home = Home::new()?;
     let mut token = [0; 16];
     let random = File::open("/dev/urandom").and_then(|mut it| it.read_exact(&mut token));
@@ -549,6 +691,18 @@ unsafe fn try_split(
         gate.local_addr().map(|address| (gate, address.port()))
     });
     let (gate, port) = gate.map_err(|error| format!("it can't listen for its copies: {error}"))?;
+    let state = state();
+    let count = match job {
+        Job::Whole => members.len() as u64,
+        Job::Pieces(place) => {
+            let place = &mut state.places[place];
+            (place.turns, place.at) = (place.turns.after(place.at), 0);
+            place.turns.pieces()
+        }
+    };
+    state.shared = if let Job::Pieces(place) = job { Some(place) } else { None };
+    // What is still to be written would be written by every copy.
+    sys::fflush(null_mut());
     let start = Instant::now();
     let who = match home.fork(copies) {
         Ok(who) => who,
@@ -557,120 +711,59 @@ unsafe fn try_split(
             return Err(why);
         }
     };
-    (state.at, state.last) = (0, false);
-    if let Rest::Loop { turns, thread, .. } = rest {
-        state.turns = Some(turns);
-        state.me = if who.number > 0 { who.number } else { thread };
-    }
     if who.number > 0 {
         drop(gate);
-        be_a_copy(body, data, rest, home, who, port, &token);
+        let copy = Copy { job, members: members.to_vec(), home, who, port, token };
+        threads::leave_for(be_a_copy, Box::into_raw(Box::new(copy)).cast());
     }
     chat(|| format!("it was forked in {} ms", start.elapsed().as_millis()));
-    hub.open(Board::new(copies, rest.count(), 1, token, world.most() + (1 << 36)), gate, home.sign_of_life());
-    state.member = Member::Program { home, made: vec![0; copies as usize] };
-    let undo = Undo::open();
-    let good = share(body, data, rest, 0);
-    let state = self::state();
+    let most = state.world.as_ref().map_or(0, World::most) + (1 << 36);
+    hub.open(Board::new(copies, count, 1, token, most), gate, home.sign_of_life());
+    state.role = Role::Program { home, made: vec![0; copies as usize] };
+    let mark = MARK.swap(TEAM[0].with(|blocks| blocks.used), Relaxed);
+    let done = share(job, members, 0).and_then(|_| self::state().join(job, undo));
+    MARK.store(mark, Relaxed);
     hub.close();
-    undo.close(good)?;
-    let result = if good {
-        state.why.clear();
-        Ok(state.at as usize)
-    } else {
-        Err(state.why.clone())
-    };
-    if let Member::Program { home, .. } = &mut state.member {
-        home.stop(good);
+    let state = self::state();
+    state.shared = None;
+    if let Role::Program { mut home, .. } = std::mem::replace(&mut state.role, Role::Nobody) {
+        home.stop(done.is_ok());
     }
-    result
+    done.map(|changed| (copies, changed))
 }
 
-/// Does this member's share of what is left. False if it gave up.
-unsafe fn share(body: Body, data: *mut c_void, rest: Rest, number: u32) -> bool {
-    let from = match rest {
-        Rest::Threads(from, _) => from,
-        Rest::Loop { thread, end, .. } => {
-            let mut good = work(body, data, SPLIT, number);
-            // The threads that no copy was have no loop left, but maybe something before or after it.
-            for thread in thread + 1..if number == 0 { end } else { 0 } {
-                state().me = thread;
-                good = good && work(body, data, SPLIT, number);
-            }
-            return good;
-        }
+/// Does this member's share. Returns the threads that went on here.
+unsafe fn share(job: Job, members: &[usize], number: u32) -> Result<Vec<usize>, String> {
+    let run = |index: usize| match go_on(index, SPLIT, MEMBER + number) {
+        Stop::Failed => Err(std::mem::take(&mut state().why)),
+        _ => Ok(()),
     };
-    loop {
-        match state().take() {
-            Ok(Some(piece)) => {
-                for thread in piece.0..piece.1 {
-                    state().me = from + thread as u32;
-                    if !work(body, data, SPLIT, number) {
-                        return false;
-                    }
-                }
-            }
-            Ok(None) => return true,
-            Err(why) => {
-                state().why = why;
-                return false;
-            }
+    if let Job::Pieces(_) = job {
+        let index = members[number as usize];
+        return run(index).map(|()| vec![index]);
+    }
+    let mut ran = Vec::new();
+    while let Some((from, to)) = state().take()? {
+        for index in &members[from as usize..to as usize] {
+            run(*index)?;
+            ran.push(*index);
         }
     }
-}
-
-/// Runs the region's code once as this member of the team. False if it gave up.
-unsafe fn work(body: Body, data: *mut c_void, mode: u8, number: u32) -> bool {
-    let state = state();
-    (state.entered, state.safe) = (state.only, true);
-    if mode == ALONE {
-        state.last = false;
-    }
-    MODE.store(mode, Relaxed);
-    WHO.store(MEMBER + number, Relaxed);
-    let good = call(body, data);
-    WHO.store(BRAID, Relaxed);
-    MODE.store(REAL, Relaxed);
-    good
+    Ok(ran)
 }
 
 impl State {
     fn take(&mut self) -> Result<Option<Piece>, String> {
-        let lost = |error: std::io::Error| format!("the link to the program ended: {error}");
-        match &mut self.member {
-            Member::Copy { rope, number, changed, .. } => {
-                if let Some(piece) = rope.take().map_err(lost)? {
-                    return Ok(Some(piece));
-                }
-                if self.turns.is_none() {
-                    // Threads that are done as a whole have no end of their loop where they could take turns.
-                    return Ok(None);
-                }
-                let world = self.world.as_mut().unwrap();
-                *changed = Some(world.patch(*number)?);
-                for patch in rope.turn().map_err(lost)? {
-                    if !world.fits(&patch) {
-                        return Err("another copy's changes don't fit this memory".into());
-                    }
-                    world.apply(&patch);
-                }
-                world.fix_again()?;
-            }
-            _ => {
-                self.look()?;
-                if let Some(piece) = hub().board().take(0) {
-                    return Ok(Some(piece));
-                }
-                self.join()?;
-            }
+        if let Role::Copy(rope) = &mut self.role {
+            return rope.take().map_err(|error| format!("the link to the program ended: {error}"));
         }
-        self.last = true;
-        Ok(None)
+        self.look()?;
+        Ok(hub().board().take(0))
     }
 
-    /// Whether anything is wrong with the copies. The lost ones are made again.
+    /// Whether anything is wrong with the copies. The lost ones are made again. Returns those that are at work.
     fn look(&mut self) -> Result<Vec<u32>, String> {
-        let Member::Program { home, made } = &mut self.member else { return Ok(Vec::new()) };
+        let Role::Program { home, made } = &mut self.role else { return Ok(Vec::new()) };
         // In this order: a copy that has ended and is missing after that will never report.
         let ended = home.ended()?;
         let mut board = hub().board();
@@ -692,44 +785,52 @@ impl State {
         Ok(missing)
     }
 
-    /// Waits for all, and takes in what they did.
-    fn join(&mut self) -> Result<(), String> {
+    /// Waits for all, and takes in what they changed, and their threads. Returns how many bytes that were.
+    fn join(&mut self, job: Job, undo: &mut Undo) -> Result<usize, String> {
         while !self.look()?.is_empty() {
             drop(hub().wait(hub().board()));
         }
-        let all: Vec<Done> = hub().board().done.iter_mut().filter_map(Option::take).collect();
+        let (all, taken) = {
+            let mut board = hub().board();
+            (board.done.iter_mut().filter_map(Option::take).collect::<Vec<Done>>(), board.taken())
+        };
         let world = self.world.as_mut().unwrap();
-        let (mut changed, mut ends, mut rest) = (vec![world.patch(0)?], Vec::new(), Vec::new());
-        for done in all {
-            let [patch, end] = done.patches;
+        let (mut changed, mut rest) = (vec![world.patch(0)?], Vec::new());
+        for Done { patch, heap, freed, said, threads } in all {
             changed.push(patch);
-            ends.push(end);
-            rest.push((done.heap, done.freed, done.said));
+            rest.push((heap, freed, said, threads));
         }
-        if let Some(at) = overlap(&changed, &ends, largest_atomic) {
+        if let Some(at) = overlap(&changed, largest_atomic) {
             return Err(format!("more than one copy changes {}", world.name(at)));
         }
-        if !ends.iter().all(|end| world.fits(end)) {
-            return Err("a copy's changes don't fit this memory".into());
-        }
-        self.at = changed.iter().chain(&ends).map(|patch| patch.changed() as u64).sum();
-        // Each turn has what the ones before it did, and so has the last one that changed a byte. They were taken in
-        // the order that the copies had them, which the board knows.
-        let ends = hub().board().turns();
+        let bytes = changed.iter().map(Patch::changed).sum();
+        undo.back.push(world.before(&changed));
         if let Err(refused) = world.take_in(changed)? {
             let braid::Refused::Conflict { at, copies } = refused else { return Err(refused.to_string()) };
             return Err(format!("copies {copies:?} change {}", world.name(at)));
         }
-        ends.iter().for_each(|end| world.apply(end));
         unsafe { sys::fflush(null_mut()) };
-        for (number, ((from, bytes), freed, said)) in (1..).zip(rest) {
+        for (number, ((from, bytes), freed, said, threads)) in (1..).zip(rest) {
             heap::take_home(number, from, &bytes).ok_or("a copy's new memory is not where it can be")?;
             LATER.lock().unwrap().extend(freed);
             for (file, text) in (1..).zip(said) {
                 write_to(file, &text);
             }
+            for (thread, stack) in threads {
+                let place = self.threads.get_mut(thread.number as usize).ok_or("a copy has a thread too many")?;
+                *place = thread;
+                if !thread.put_back(&stack) {
+                    return Err("a thread's stack is not where it can be".into());
+                }
+            }
         }
-        Ok(())
+        if let Job::Pieces(place) = job {
+            // Some are left if all threads stopped before they came to the loop.
+            let place = &mut self.places[place];
+            let taken = taken.ok_or("some pieces of the loop were lost")?;
+            place.at = place.turns.count.min(taken * place.turns.chunk);
+        }
+        Ok(bytes)
     }
 }
 
@@ -738,18 +839,16 @@ impl State {
 /// Two copies that add to one number can both change bytes that the other one left as they were. Put together, those
 /// would be a number that no thread ever had. Threads can work on one number like that only with atomic instructions,
 /// so in a program that has none for numbers of this size, these are small things next to each other.
-fn overlap(changed: &[Patch], ends: &[Patch], largest_atomic: impl Fn() -> u64) -> Option<u64> {
+fn overlap(changed: &[Patch], largest_atomic: impl Fn() -> u64) -> Option<u64> {
     const LARGEST: u64 = 16;
-    // The turns are one after the other, so among themselves they are as one.
-    let turns = ends.iter().map(|end| (usize::MAX, end));
-    let all = changed.iter().enumerate().chain(turns);
+    let all = changed.iter().enumerate();
     let all = all.flat_map(|(who, patch)| patch.runs().map(move |(at, bytes)| (at, at + bytes.len() as u64, who)));
     let mut all: Vec<_> = all.collect();
     // They are in order already for each copy, of which this one makes use.
     all.sort();
     let mut size = None;
     // The run that goes furthest so far, and the one of another copy that does.
-    let (mut far, mut other) = ((0, usize::MAX - 1), (0, usize::MAX - 1));
+    let (mut far, mut other) = ((0, usize::MAX), (0, usize::MAX));
     for (at, end, who) in all {
         let before = if far.1 == who { other.0 } else { far.0 };
         if at < before {
@@ -777,82 +876,195 @@ fn write_to(file: c_int, text: &[u8]) {
     let _ = file.write_all(text);
 }
 
-/// The whole life of a copy.
-unsafe fn be_a_copy(
-    body: Body, data: *mut c_void, rest: Rest, mut home: Home, who: Who, port: u16, token: &[u8; 16],
-) -> ! {
+/// How the program gets back to where it was when this was opened. Until it is closed the C library's malloc rests.
+struct Undo {
+    caller: usize,
+    blocks: Blocks,
+    /// What leads from each base to the one before it.
+    back: Vec<Back>,
+    threads: Vec<(Thread, Vec<u8>)>,
+    places: Vec<Place>,
+    output: Output,
+    /// How long one thread ran alone, and how long the work was shared.
+    alone: Duration,
+    shared: Duration,
+}
+
+impl Undo {
+    fn open(caller: usize) -> Result<Undo, String> {
+        if has_thread_variables() {
+            return Err("it has variables of which each thread has its own".into());
+        }
+        // What the program has printed already is no part of it.
+        unsafe { sys::fflush(null_mut()) };
+        let state = state();
+        if state.world.is_none() {
+            state.world = Some(World::new()?);
+        }
+        state.world.as_mut().unwrap().settle(caller)?;
+        state.undoable = true;
+        let blocks = TEAM[0].with(|blocks| *blocks);
+        RESTS.store(true, Relaxed);
+        MARK.store(blocks.used, Relaxed);
+        Ok(Undo {
+            caller,
+            blocks,
+            back: Vec::new(),
+            threads: state.threads.iter().map(|thread| (*thread, thread.stack().to_vec())).collect(),
+            places: state.places.clone(),
+            output: Output::keep()?,
+            alone: Duration::ZERO,
+            shared: Duration::ZERO,
+        })
+    }
+
+    /// Takes the memory as it is now as the base.
+    fn settle(&mut self) -> Result<(), String> {
+        let world = state().world.as_mut().unwrap();
+        self.back.push(world.way_back()?);
+        world.settle(self.caller)
+    }
+
+    /// All stays as it is now if it is good, and becomes what it was if not.
+    fn close(&mut self, good: bool) {
+        self.output.let_go(good);
+        let later = std::mem::take(&mut *LATER.lock().unwrap());
+        RESTS.store(false, Relaxed);
+        MARK.store(0, Relaxed);
+        let state = state();
+        state.undoable = false;
+        if good {
+            return heap::catch_up(later);
+        }
+        TEAM[0].with(|blocks| *blocks = self.blocks);
+        let world = state.world.as_mut().unwrap();
+        let mut back = world.undo().is_ok() && self.back.iter().rev().all(|back| world.go_back(back));
+        state.places = std::mem::take(&mut self.places);
+        for (index, (thread, stack)) in self.threads.iter().enumerate() {
+            state.threads[index] = *thread;
+            back = back && thread.put_back(stack);
+        }
+        if !back {
+            say("the program can't go on, as some of its memory is not there any more");
+            unsafe { sys::_exit(70) };
+        }
+    }
+}
+
+/// What the program prints while that can still be undone.
+struct Output([Option<(c_int, File)>; 2]);
+
+impl Output {
+    fn keep() -> Result<Output, String> {
+        let keep = |file: c_int| unsafe {
+            // How far it is would be of no use later, and does no harm twice.
+            if file == 2 && sys::isatty(file) == 1 {
+                return Ok(None);
+            }
+            let before = sys::dup(file);
+            // It may be closed.
+            if before < 0 { Ok(None) } else { memory_for(file).map(|kept| Some((before, kept))) }
+        };
+        Ok(Output([keep(1)?, keep(2)?]))
+    }
+
+    fn let_go(&mut self, good: bool) {
+        unsafe { sys::fflush(null_mut()) };
+        for (file, kept) in (1..).zip(&mut self.0) {
+            let Some((before, kept)) = kept.take() else { continue };
+            unsafe {
+                sys::dup2(before, file);
+                sys::close(before);
+            }
+            if good {
+                write_to(file, &read_back(kept));
+            }
+        }
+    }
+}
+
+/// From now on what goes to this file goes to memory.
+fn memory_for(file: c_int) -> Result<File, String> {
+    unsafe {
+        let memory = sys::memfd_create(b"braid-said\0".as_ptr().cast(), 1);
+        if memory < 0 || sys::dup2(memory, file) != file {
+            return Err(format!("no file for what it prints: {}", std::io::Error::last_os_error()));
+        }
+        Ok(File::from_raw_fd(memory))
+    }
+}
+
+/// Gives the C library a buffer for the standard output that is not part of the program's memory.
+fn listen(by_line: bool) {
+    const BUFFER: usize = 1 << 16;
+    const BY_LINE: c_int = 1;
+    let buffer = Box::leak(vec![0; BUFFER].into_boxed_slice());
+    unsafe { sys::setvbuf(sys::stdout, buffer.as_mut_ptr(), if by_line { BY_LINE } else { 0 }, BUFFER) };
+}
+
+fn read_back(mut file: File) -> Vec<u8> {
+    let mut text = Vec::new();
+    let _ = file.seek(SeekFrom::Start(0)).and_then(|_| file.read_to_end(&mut text));
+    text
+}
+
+/// What a copy has to know when it begins.
+struct Copy {
+    job: Job,
+    members: Vec<usize>,
+    home: Home,
+    who: Who,
+    port: u16,
+    token: [u8; 16],
+}
+
+/// The whole life of a copy. It has a stack of its own, as it may not write to the program's.
+unsafe extern "C" fn be_a_copy(copy: *mut c_void) {
+    let Copy { job, members, mut home, who, port, token } = *Box::from_raw(copy.cast::<Copy>());
     let Who { number, life, host } = who;
     let quit = |why: String| -> ! {
         say(&format!("copy {number}: {why}"));
         sys::_exit(1)
     };
-    // Also what the C library frees of its own is part of the memory that is merged.
-    RESTS.store(true, Relaxed);
-    let said = listen_to_myself().unwrap_or_else(|why| quit(why));
-    let rope = Rope::new(&host, port, token, number, life);
+    // What it prints goes to memory and comes home with the rest. Nobody would read it where the copy is.
+    let said = [1, 2].map(|file| memory_for(file).unwrap_or_else(|why| quit(why)));
+    listen(false);
+    let rope = Rope::new(&host, port, &token, number, life);
     let rope = rope.unwrap_or_else(|error| quit(format!("it can't reach the program at {host}: {error}")));
-    state().world.as_mut().unwrap().part().unwrap_or_else(|why| quit(why));
+    let state = state();
+    state.role = Role::Copy(rope);
+    let world = state.world.as_mut().unwrap();
+    world.part().unwrap_or_else(|why| quit(why));
+    // After a loop that the compiler has shared out nothing is called when the threads put a sum together.
+    threads::guard(world.guarded().into_iter());
     let from = TEAM[number as usize].with(|blocks| {
         blocks.renew();
         blocks.used
     });
     MARK.store(from, Relaxed);
     LATER.lock().unwrap().clear();
-    let state = state();
-    state.member = Member::Copy { rope, number, changed: None };
-    let good = share(body, data, rest, number);
+    let ran = share(job, &members, number);
     let state = self::state();
-    let Member::Copy { rope, changed, .. } = &mut state.member else { quit("it is no copy".into()) };
-    if !good {
-        rope.failed(&state.why);
+    let Role::Copy(rope) = &mut state.role else { quit("it is no copy".into()) };
+    let ran = ran.unwrap_or_else(|why| {
+        rope.failed(&why);
         home.leave();
-        sys::_exit(1);
-    }
+        sys::_exit(1)
+    });
     sys::fflush(null_mut());
-    let world = state.world.as_mut().unwrap();
-    let finish = || -> Result<Done, String> {
-        // Without a loop it had no turn, and all it did is one thing.
-        let now = world.patch(number)?;
-        let nothing = || Patch::over(number, &braid::Layout::default(), &[], |_| (&[], &[]));
-        let patches = match changed.take() {
-            Some(changed) => [changed, now],
-            None => [now, nothing()],
-        };
-        let end = TEAM[number as usize].with(|blocks| blocks.used);
-        let bytes = std::slice::from_raw_parts(from as *const u8, end - from).to_vec();
-        let freed = std::mem::take(&mut *LATER.lock().unwrap());
-        Ok(Done { patches, heap: (from, bytes), freed, said: said.map(read_back) })
+    let end = TEAM[number as usize].with(|blocks| blocks.used);
+    let done = Done {
+        patch: state.world.as_ref().unwrap().patch(number).unwrap_or_else(|why| quit(why)),
+        heap: (from, std::slice::from_raw_parts(from as *const u8, end - from).to_vec()),
+        freed: std::mem::take(&mut *LATER.lock().unwrap()),
+        said: said.map(read_back),
+        threads: ran.iter().map(|index| (state.threads[*index], state.threads[*index].stack().to_vec())).collect(),
     };
-    let done = finish().unwrap_or_else(|why| quit(why));
     if let Err(error) = rope.done(&done) {
         quit(format!("the program did not take what it did: {error}"));
     }
     home.leave();
     sys::_exit(0)
-}
-
-/// What a copy prints goes into files, and comes home with the rest. Nobody would read it where the copy is.
-fn listen_to_myself() -> Result<[File; 2], String> {
-    const BUFFER: usize = 1 << 16;
-    let file = |to: c_int| unsafe {
-        let file = sys::memfd_create(b"braid-said\0".as_ptr().cast(), 1);
-        if file < 0 || sys::dup2(file, to) != to {
-            return Err(format!("no file for what it prints: {}", std::io::Error::last_os_error()));
-        }
-        Ok(File::from_raw_fd(file))
-    };
-    let files = [file(1)?, file(2)?];
-    // The old buffer is part of the memory that is merged.
-    let buffer = Box::leak(vec![0; BUFFER].into_boxed_slice());
-    unsafe { sys::setvbuf(sys::stdout, buffer.as_mut_ptr(), 0, BUFFER) };
-    Ok(files)
-}
-
-fn read_back(mut file: File) -> Vec<u8> {
-    let mut text = Vec::new();
-    let _ = file.seek(SeekFrom::Start(0)).and_then(|_| file.read_to_end(&mut text));
-    let _ = file.as_raw_fd();
-    text
 }
 
 #[test]
@@ -866,20 +1078,17 @@ fn copies_that_change_one_number_are_found() {
         changes.iter().for_each(|(from, to)| mine[*from..*to].fill(1));
         Patch::new(copy, &layout, &base, &mine, &[0])
     };
-    let overlap = |changed: &[&Patch], ends: &[&Patch], size| {
+    let overlap = |changed: &[&Patch], size| {
         let all = |patches: &[&Patch]| patches.iter().map(|it| (*it).clone()).collect::<Vec<_>>();
-        overlap(&all(changed), &all(ends), || size)
+        overlap(&all(changed), || size)
     };
     let (left, right) = (patch(0, &[(0, 4), (100, 108)]), patch(1, &[(4, 8), (108, 112)]));
-    assert_eq!(overlap(&[&left, &right], &[], 1), None);
-    assert_eq!(overlap(&[&left, &right], &[], 4), None);
-    assert_eq!(overlap(&[&left, &right], &[], 8), Some(0));
-    assert_eq!(overlap(&[&right, &patch(2, &[(8, 16), (120, 121)])], &[], 8), None);
+    assert_eq!(overlap(&[&left, &right], 1), None);
+    assert_eq!(overlap(&[&left, &right], 4), None);
+    assert_eq!(overlap(&[&left, &right], 8), Some(0));
+    assert_eq!(overlap(&[&right, &patch(2, &[(8, 16), (120, 121)])], 8), None);
     // One copy's long run is over many of another one's, and a third one comes in between.
     let (long, short) = (patch(0, &[(0, 1000)]), patch(1, &[(2000, 2008)]));
-    assert_eq!(overlap(&[&long, &short, &patch(2, &[(992, 993)])], &[], 1), Some(992));
-    assert_eq!(overlap(&[&long, &short, &patch(2, &[(1000, 1001)])], &[], 8), None);
-    // Turns see each other's changes, but none sees what another copy did in its loop.
-    assert_eq!(overlap(&[&long], &[&right, &right], 1), Some(4));
-    assert_eq!(overlap(&[&long], &[&patch(1, &[(1000, 1008)]), &patch(2, &[(1000, 1004)])], 8), None);
+    assert_eq!(overlap(&[&long, &short, &patch(2, &[(992, 993)])], 1), Some(992));
+    assert_eq!(overlap(&[&long, &short, &patch(2, &[(1000, 1001)])], 8), None);
 }

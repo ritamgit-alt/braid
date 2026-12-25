@@ -149,7 +149,7 @@ pub static LATER: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 /// Reserves the addresses for all, or says that there are not enough.
 pub fn reserve() -> bool {
-    TEAM.iter().all(|heap| heap.with(|blocks| {
+    crate::threads::reserve() && TEAM.iter().all(|heap| heap.with(|blocks| {
         if blocks.start == 0 {
             blocks.reserve(PLACE);
         }

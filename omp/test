@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs every program in tests/ as it is, and split into copies that are processes. Both have to print the same.
-# The first line of each says what is expected: `split`, or why it can't be. With BUILT the programs are kept in that
-# folder, and with ONLY_BUILD=1 they are only compiled, to run where there is no compiler.
+# The first line of each says what is expected: `split`, why it can't be, or `alone` if it is not worth it. With BUILT
+# the programs are kept in that folder, and with ONLY_BUILD=1 they are only compiled, to run where there is no compiler.
 set -u
 cd "$(dirname "$0")"
 export BRAID_COPIES=${BRAID_COPIES:-processes} BRAID_LOG=1 BRAID_LEAST=${BRAID_LEAST:-0.5}
@@ -23,9 +23,12 @@ for source in "$@"; do
     good=yes
     [ $code = 0 ] || good="it ended with $code"
     cmp -s <(sort "$out/plain") <(sort "$out/split") || good="it printed something else"
-    [ "$(sort "$out/plain.err")" = "$(grep -v '^braid: ' "$out/said" | sort)" ] || good="it wrote something else to stderr"
+    [ "$(sort "$out/plain.err")" = "$(grep -v '^braid: ' "$out/said" | sort)" ] || good="stderr has something else"
     if [ "$wanted" = split ]; then
-        if grep -q 'runs in one machine' "$out/said" || ! grep -q ' came home' "$out/said"; then good="it was not split"; fi
+        grep -q ' came home' "$out/said" || good="it was not split"
+        ! grep -q 'runs in one machine' "$out/said" || good="not all was split"
+    elif [ "$wanted" = alone ]; then
+        ! grep -q 'runs in one machine\| came home' "$out/said" || good="it was split, or said why not"
     else
         grep -q "runs in one machine: .*$wanted" "$out/said" || good="it did not say: $wanted"
     fi

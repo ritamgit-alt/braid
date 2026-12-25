@@ -1,25 +1,53 @@
 //! The functions of GCC's OpenMP library that a compiled program calls. Each goes on to the real one, unless the
-//! region it is called from is tried or split.
+//! region it is called from runs here.
 
-use crate::jump::Body;
-use crate::real;
-use crate::region::{self, never_apart, next, together, Loop};
+use crate::region::{self, barrier, enter, is_real, next, one_at_a_time, single, with_threads, Loop};
+use crate::sys::Start;
+use crate::threads::{self, Body};
+use crate::{is_known, real, world};
 use std::ffi::{c_int, c_long, c_uint, c_ulong, c_void};
 use std::hint::black_box;
+
+type Data = *mut c_void;
+
+/// How many threads to ask the real library for: what the program wants, or as many as fit this machine if it
+/// only repeats what it was told.
+fn few(threads: c_uint) -> c_uint {
+    if Some(threads) == region::threads() { 0 } else { threads }
+}
+
+/// An address below which nothing on the stack is the program's, as long as the function that has it runs.
+macro_rules! here {
+    () => {
+        black_box(&0u8) as *const u8 as usize
+    };
+}
+
+/// A region with loops of all kinds, and other things.
+#[no_mangle]
+pub unsafe extern "C" fn GOMP_parallel(body: Body, data: Data, threads: c_uint, flags: c_uint) {
+    if !is_real() {
+        return region::inside(body, data, None);
+    }
+    region::parallel(body, data, threads, here!(), || {
+        real!(GOMP_parallel: fn(Body, Data, c_uint, c_uint))(body, data, few(threads), flags)
+    });
+}
 
 /// `parallel for`, for each way to hand out a loop's turns.
 macro_rules! parallel_loops {
     ($($name:ident)*) => {$(
         #[no_mangle]
         pub unsafe extern "C" fn $name(
-            body: Body, data: *mut c_void, threads: c_uint, start: c_long, end: c_long, step: c_long, chunk: c_long,
+            body: Body, data: Data, threads: c_uint, start: c_long, end: c_long, step: c_long, chunk: c_long,
             flags: c_uint,
         ) {
-            let real = real!($name: fn(Body, *mut c_void, c_uint, c_long, c_long, c_long, c_long, c_uint));
-            // All from here up is the caller's, or stays as it is until this returns.
-            let here = 0u8;
             let turns = Loop::new(start, end, step, chunk);
-            region::parallel_loop(body, data, threads, turns, black_box(&here) as *const u8 as usize, |rest| {
+            if !is_real() {
+                return region::inside(body, data, Some(turns));
+            }
+            region::parallel_loop(body, data, threads, turns, here!(), |rest| {
+                let real = real!($name: fn(Body, Data, c_uint, c_long, c_long, c_long, c_long, c_uint));
                 real(body, data, few(threads), rest.start as c_long, end, step, chunk, flags)
             });
         }
@@ -31,24 +59,46 @@ parallel_loops! {
     GOMP_parallel_loop_nonmonotonic_dynamic GOMP_parallel_loop_nonmonotonic_guided
 }
 
-/// How many threads to ask the real library for: what the program wants, or as many as fit this machine if it
-/// only repeats what it was told.
-fn few(threads: c_uint) -> c_uint {
-    if Some(threads) == region::threads() { 0 } else { threads }
+/// The same if the user says how, which here is one turn after the other.
+macro_rules! parallel_loops_runtime {
+    ($($name:ident)*) => {$(
+        #[no_mangle]
+        pub unsafe extern "C" fn $name(
+            body: Body, data: Data, threads: c_uint, start: c_long, end: c_long, step: c_long, flags: c_uint,
+        ) {
+            let turns = Loop::new(start, end, step, 1);
+            if !is_real() {
+                return region::inside(body, data, Some(turns));
+            }
+            region::parallel_loop(body, data, threads, turns, here!(), |rest| {
+                let real = real!($name: fn(Body, Data, c_uint, c_long, c_long, c_long, c_uint));
+                real(body, data, few(threads), rest.start as c_long, end, step, flags)
+            });
+        }
+    )*};
 }
 
-/// Any other region. The loops in it are of the kinds below, or the compiler has shared them out by itself.
+parallel_loops_runtime! {
+    GOMP_parallel_loop_runtime GOMP_parallel_loop_nonmonotonic_runtime GOMP_parallel_loop_maybe_nonmonotonic_runtime
+}
+
+/// `parallel sections`: a loop over the sections, which begin with 1.
 #[no_mangle]
-pub unsafe extern "C" fn GOMP_parallel(body: Body, data: *mut c_void, threads: c_uint, flags: c_uint) {
-    let real = real!(GOMP_parallel: fn(Body, *mut c_void, c_uint, c_uint));
-    if !region::is_real() {
-        never_apart("a parallel region inside");
-        return real(body, data, 1, flags);
+pub unsafe extern "C" fn GOMP_parallel_sections(
+    body: Body, data: Data, threads: c_uint, count: c_uint, flags: c_uint,
+) {
+    let turns = Loop::new(1, c_long::from(count) + 1, 1, 1);
+    if !is_real() {
+        return region::inside(body, data, Some(turns));
     }
-    let here = 0u8;
-    region::parallel(body, data, threads, black_box(&here) as *const u8 as usize, || {
-        real(body, data, few(threads), flags)
+    // The real one can't begin with a later section, so this one has to be undone as a whole if it is not split.
+    region::parallel_sections(body, data, threads, turns, here!(), || {
+        real!(GOMP_parallel_sections: fn(Body, Data, c_uint, c_uint, c_uint))(body, data, few(threads), count, flags)
     });
+}
+
+unsafe fn hand_out(piece: Option<region::Turns>, start: *mut c_long, end: *mut c_long) -> bool {
+    piece.map(|piece| (*start, *end) = (piece.0 as c_long, piece.1 as c_long)).is_some()
 }
 
 macro_rules! starts {
@@ -57,13 +107,11 @@ macro_rules! starts {
         pub unsafe extern "C" fn $name(
             start: c_long, end: c_long, step: c_long, chunk: c_long, from: *mut c_long, to: *mut c_long,
         ) -> bool {
-            if region::is_real() {
+            if is_real() {
                 let real = real!($name: fn(c_long, c_long, c_long, c_long, *mut c_long, *mut c_long) -> bool);
                 return real(start, end, step, chunk, from, to);
             }
-            let Some(piece) = region::enter(Loop::new(start, end, step, chunk)) else { return false };
-            (*from, *to) = (piece.0 as c_long, piece.1 as c_long);
-            true
+            hand_out(enter(Loop::new(start, end, step, chunk)), from, to)
         }
     )*};
 }
@@ -73,6 +121,25 @@ starts! {
     GOMP_loop_nonmonotonic_dynamic_start GOMP_loop_nonmonotonic_guided_start
 }
 
+macro_rules! starts_runtime {
+    ($($name:ident)*) => {$(
+        #[no_mangle]
+        pub unsafe extern "C" fn $name(
+            start: c_long, end: c_long, step: c_long, from: *mut c_long, to: *mut c_long,
+        ) -> bool {
+            if is_real() {
+                let real = real!($name: fn(c_long, c_long, c_long, *mut c_long, *mut c_long) -> bool);
+                return real(start, end, step, from, to);
+            }
+            hand_out(enter(Loop::new(start, end, step, 1)), from, to)
+        }
+    )*};
+}
+
+starts_runtime! {
+    GOMP_loop_runtime_start GOMP_loop_nonmonotonic_runtime_start GOMP_loop_maybe_nonmonotonic_runtime_start
+}
+
 /// The same for numbers without signs. `up` says which way the loop goes.
 macro_rules! starts_unsigned {
     ($($name:ident)*) => {$(
@@ -80,13 +147,11 @@ macro_rules! starts_unsigned {
         pub unsafe extern "C" fn $name(
             up: bool, start: u64, end: u64, step: u64, chunk: u64, from: *mut u64, to: *mut u64,
         ) -> bool {
-            if region::is_real() {
+            if is_real() {
                 let real = real!($name: fn(bool, u64, u64, u64, u64, *mut u64, *mut u64) -> bool);
                 return real(up, start, end, step, chunk, from, to);
             }
-            let Some(piece) = region::enter(Loop::unsigned(up, start, end, step, chunk)) else { return false };
-            (*from, *to) = piece;
-            true
+            hand_out(enter(Loop::unsigned(up, start, end, step, chunk)), from.cast(), to.cast())
         }
     )*};
 }
@@ -96,96 +161,247 @@ starts_unsigned! {
     GOMP_loop_ull_nonmonotonic_dynamic_start GOMP_loop_ull_nonmonotonic_guided_start
 }
 
+macro_rules! starts_unsigned_runtime {
+    ($($name:ident)*) => {$(
+        #[no_mangle]
+        pub unsafe extern "C" fn $name(
+            up: bool, start: u64, end: u64, step: u64, from: *mut u64, to: *mut u64,
+        ) -> bool {
+            if is_real() {
+                let real = real!($name: fn(bool, u64, u64, u64, *mut u64, *mut u64) -> bool);
+                return real(up, start, end, step, from, to);
+            }
+            hand_out(enter(Loop::unsigned(up, start, end, step, 1)), from.cast(), to.cast())
+        }
+    )*};
+}
+
+starts_unsigned_runtime! {
+    GOMP_loop_ull_runtime_start GOMP_loop_ull_nonmonotonic_runtime_start
+    GOMP_loop_ull_maybe_nonmonotonic_runtime_start
+}
+
 macro_rules! nexts {
     ($($name:ident)*) => {$(
         #[no_mangle]
         pub unsafe extern "C" fn $name(start: *mut c_long, end: *mut c_long) -> bool {
-            if region::is_real() {
+            if is_real() {
                 return real!($name: fn(*mut c_long, *mut c_long) -> bool)(start, end);
             }
-            let Some(piece) = next() else { return false };
-            (*start, *end) = (piece.0 as c_long, piece.1 as c_long);
-            true
+            hand_out(next(), start, end)
         }
     )*};
 }
 
 nexts! {
-    GOMP_loop_dynamic_next GOMP_loop_guided_next
-    GOMP_loop_nonmonotonic_dynamic_next GOMP_loop_nonmonotonic_guided_next
-    GOMP_loop_ull_dynamic_next GOMP_loop_ull_guided_next
+    GOMP_loop_dynamic_next GOMP_loop_guided_next GOMP_loop_runtime_next
+    GOMP_loop_nonmonotonic_dynamic_next GOMP_loop_nonmonotonic_guided_next GOMP_loop_nonmonotonic_runtime_next
+    GOMP_loop_maybe_nonmonotonic_runtime_next
+    GOMP_loop_ull_dynamic_next GOMP_loop_ull_guided_next GOMP_loop_ull_runtime_next
     GOMP_loop_ull_nonmonotonic_dynamic_next GOMP_loop_ull_nonmonotonic_guided_next
+    GOMP_loop_ull_nonmonotonic_runtime_next GOMP_loop_ull_maybe_nonmonotonic_runtime_next
+}
+
+/// Which section comes next, or 0.
+fn section(piece: Option<region::Turns>) -> c_uint {
+    piece.map_or(0, |piece| piece.0 as c_uint)
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn GOMP_loop_end_nowait() {
-    if region::is_real() {
-        real!(GOMP_loop_end_nowait: fn())()
+pub unsafe extern "C" fn GOMP_sections_start(count: c_uint) -> c_uint {
+    if is_real() {
+        return real!(GOMP_sections_start: fn(c_uint) -> c_uint)(count);
+    }
+    section(enter(Loop::new(1, c_long::from(count) + 1, 1, 1)))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn GOMP_sections_next() -> c_uint {
+    if is_real() {
+        return real!(GOMP_sections_next: fn() -> c_uint)();
+    }
+    section(next())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn GOMP_single_start() -> bool {
+    if is_real() {
+        return real!(GOMP_single_start: fn() -> bool)();
+    }
+    single()
+}
+
+/// Null for the thread that does the section, and for the others what that one gives them.
+#[no_mangle]
+pub unsafe extern "C" fn GOMP_single_copy_start() -> Data {
+    if is_real() {
+        return real!(GOMP_single_copy_start: fn() -> Data)();
+    }
+    if single() { std::ptr::null_mut() } else { region::given() as Data }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn GOMP_single_copy_end(data: Data) {
+    if is_real() {
+        return real!(GOMP_single_copy_end: fn(Data))(data);
+    }
+    region::give(data as usize);
+}
+
+/// What one of the threads does while others wait, or all wait for each other. `$here` does the same here.
+macro_rules! waits {
+    ($($name:ident() $(-> $back:ty)?, $here:expr;)*) => {$(
+        #[no_mangle]
+        pub unsafe extern "C" fn $name() $(-> $back)? {
+            if is_real() {
+                return real!($name: fn() $(-> $back)?)();
+            }
+            $here
+        }
+    )*};
+}
+
+waits! {
+    GOMP_barrier(), barrier();
+    GOMP_loop_end(), barrier();
+    GOMP_sections_end(), barrier();
+    GOMP_loop_end_nowait(), ();
+    GOMP_sections_end_nowait(), ();
+    // Whether the rest was called off, which it never is.
+    GOMP_barrier_cancel() -> bool, { barrier(); false };
+    GOMP_loop_end_cancel() -> bool, { barrier(); false };
+    GOMP_sections_end_cancel() -> bool, { barrier(); false };
+    GOMP_critical_start(), one_at_a_time("a critical section");
+    GOMP_critical_end(), ();
+    GOMP_atomic_start(), one_at_a_time("atomic operations");
+    GOMP_atomic_end(), ();
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn GOMP_critical_name_start(name: *mut Data) {
+    if is_real() {
+        return real!(GOMP_critical_name_start: fn(*mut Data))(name);
+    }
+    one_at_a_time("a critical section");
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn GOMP_critical_name_end(name: *mut Data) {
+    if is_real() {
+        real!(GOMP_critical_name_end: fn(*mut Data))(name)
     }
 }
 
-/// What the threads of a region do together. In the end of a loop the copies take turns, and need not wait.
-macro_rules! togethers {
-    ($($name:ident($($arg:ident: $of:ty),*) $(-> $back:ty)?, $what:expr;)*) => {$(
+/// Locks are memory like any other, so at home the real functions do what is right. But nobody can wait there.
+macro_rules! locks {
+    ($($set:ident $test:ident $unset:ident)*) => {$(
         #[no_mangle]
-        pub unsafe extern "C" fn $name($($arg: $of),*) $(-> $back)? {
-            if !region::is_real() {
-                together($what);
+        pub unsafe extern "C" fn $set(lock: Data) {
+            if is_real() {
+                return real!($set: fn(Data))(lock);
             }
-            real!($name: fn($($of),*) $(-> $back)?)($($arg),*)
+            one_at_a_time("a lock");
+            if real!($test: fn(Data) -> c_int)(lock) == 0 {
+                region::is_locked();
+            }
+        }
+
+        #[no_mangle]
+        pub unsafe extern "C" fn $test(lock: Data) -> c_int {
+            if !is_real() {
+                one_at_a_time("a lock");
+            }
+            real!($test: fn(Data) -> c_int)(lock)
+        }
+
+        #[no_mangle]
+        pub unsafe extern "C" fn $unset(lock: Data) {
+            if !is_real() {
+                one_at_a_time("a lock");
+            }
+            real!($unset: fn(Data))(lock)
         }
     )*};
 }
 
-togethers! {
-    GOMP_critical_start(), "a critical section";
-    GOMP_critical_end(), "a critical section";
-    GOMP_critical_name_start(name: *mut *mut c_void), "a critical section";
-    GOMP_critical_name_end(name: *mut *mut c_void), "a critical section";
-    GOMP_atomic_start(), "atomic operations";
-    GOMP_atomic_end(), "atomic operations";
-    omp_set_lock(lock: *mut c_void), "a lock";
-    omp_unset_lock(lock: *mut c_void), "a lock";
-    omp_test_lock(lock: *mut c_void) -> c_int, "a lock";
-    omp_set_nest_lock(lock: *mut c_void), "a lock";
-    omp_unset_nest_lock(lock: *mut c_void), "a lock";
-    omp_test_nest_lock(lock: *mut c_void) -> c_int, "a lock";
+locks! {
+    omp_set_lock omp_test_lock omp_unset_lock
+    omp_set_nest_lock omp_test_nest_lock omp_unset_nest_lock
 }
 
-/// The same for what the end of a loop can't have either.
-macro_rules! never_aparts {
-    ($($name:ident($($arg:ident: $of:ty),*) $(-> $back:ty)?, $what:expr;)*) => {$(
+/// What is left to the real library with all its threads.
+macro_rules! left {
+    ($($what:literal: $($name:ident($($of:ty),*) $(-> $back:ty)?;)*)*) => {$($(
+        left!(@ $what, $name [$($of),*] [$($back)?] a b c d e f g h i j k l);
+    )*)*};
+    // Gives a name to each argument.
+    (@ $what:literal, $name:ident [$($of:ty),*] [$($back:ty)?] $($letter:ident)*) => {
+        left!(@@ $what, $name [$($of,)*] [$($letter)*] [] [$($back)?]);
+    };
+    (@@ $what:literal, $name:ident [$of:ty, $($ofs:ty,)*] [$letter:ident $($letters:ident)*] [$($done:tt)*]
+     $back:tt) => {
+        left!(@@ $what, $name [$($ofs,)*] [$($letters)*] [$($done)* ($letter: $of)] $back);
+    };
+    (@@ $what:literal, $name:ident [] $letters:tt [$(($letter:ident: $of:ty))*] [$($back:ty)?]) => {
         #[no_mangle]
-        pub unsafe extern "C" fn $name($($arg: $of),*) $(-> $back)? {
-            if !region::is_real() {
-                never_apart($what);
-            }
-            real!($name: fn($($of),*) $(-> $back)?)($($arg),*)
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "C" fn $name($($letter: $of),*) $(-> $back)? {
+            let real = || real!($name: fn($($of),*) $(-> $back)?)($($letter),*);
+            if is_real() { real() } else { with_threads($what, real) }
         }
-    )*};
+    };
 }
 
-never_aparts! {
-    GOMP_barrier(), "a barrier";
-    GOMP_ordered_start(), "an ordered section";
-    GOMP_ordered_end(), "an ordered section";
-    GOMP_single_start() -> bool, "a single section";
-    GOMP_single_copy_start() -> *mut c_void, "a single section";
-    GOMP_single_copy_end(data: *mut c_void), "a single section";
-    GOMP_sections_start(count: c_uint) -> c_uint, "sections";
-    GOMP_sections_next() -> c_uint, "sections";
-    GOMP_sections_end(), "sections";
-    GOMP_sections_end_nowait(), "sections";
-    GOMP_loop_end(), "a barrier";
-    GOMP_taskwait(), "tasks";
-    GOMP_taskyield(), "tasks";
-    GOMP_taskgroup_start(), "tasks";
-    GOMP_taskgroup_end(), "tasks";
+type Copy = Option<unsafe extern "C" fn(Data, Data)>;
+type Longs = *mut c_long;
+type Unsigned = *mut u64;
+
+left! {
+    "tasks":
+    GOMP_task(Body, Data, Copy, c_long, c_long, bool, c_uint, *mut Data, c_int, Data);
+    GOMP_taskloop(Body, Data, Copy, c_long, c_long, c_uint, c_ulong, c_int, c_long, c_long, c_long);
+    GOMP_taskloop_ull(Body, Data, Copy, c_long, c_long, c_uint, c_ulong, c_int, u64, u64, u64);
+    GOMP_taskwait();
+    GOMP_taskwait_depend(*mut Data);
+    GOMP_taskyield();
+    GOMP_taskgroup_start();
+    GOMP_taskgroup_end();
+    GOMP_taskgroup_reduction_register(Data);
+    GOMP_taskgroup_reduction_unregister(Data);
+    GOMP_task_reduction_remap(usize, usize, *mut Data);
+    GOMP_workshare_task_reduction_unregister(bool);
+    GOMP_parallel_reductions(Body, Data, c_uint, c_uint) -> c_uint;
+    GOMP_loop_start(c_long, c_long, c_long, c_long, c_long, Longs, Longs, Data, *mut Data) -> bool;
+    GOMP_loop_ull_start(bool, u64, u64, u64, c_long, u64, Unsigned, Unsigned, Data, *mut Data) -> bool;
+    GOMP_sections2_start(c_uint, Data, *mut Data) -> c_uint;
+    GOMP_scope_start(Data);
+    "an ordered loop":
+    GOMP_ordered_start();
+    GOMP_ordered_end();
+    GOMP_loop_ordered_static_start(c_long, c_long, c_long, c_long, Longs, Longs) -> bool;
+    GOMP_loop_ordered_dynamic_start(c_long, c_long, c_long, c_long, Longs, Longs) -> bool;
+    GOMP_loop_ordered_guided_start(c_long, c_long, c_long, c_long, Longs, Longs) -> bool;
+    GOMP_loop_ordered_runtime_start(c_long, c_long, c_long, Longs, Longs) -> bool;
+    GOMP_loop_ordered_start(c_long, c_long, c_long, c_long, c_long, Longs, Longs, Data, *mut Data) -> bool;
+    GOMP_loop_ull_ordered_static_start(bool, u64, u64, u64, u64, Unsigned, Unsigned) -> bool;
+    GOMP_loop_ull_ordered_dynamic_start(bool, u64, u64, u64, u64, Unsigned, Unsigned) -> bool;
+    GOMP_loop_ull_ordered_guided_start(bool, u64, u64, u64, u64, Unsigned, Unsigned) -> bool;
+    GOMP_loop_ull_ordered_runtime_start(bool, u64, u64, u64, Unsigned, Unsigned) -> bool;
+    GOMP_loop_doacross_static_start(c_uint, Longs, c_long, Longs, Longs) -> bool;
+    GOMP_loop_doacross_dynamic_start(c_uint, Longs, c_long, Longs, Longs) -> bool;
+    GOMP_loop_doacross_guided_start(c_uint, Longs, c_long, Longs, Longs) -> bool;
+    GOMP_loop_doacross_runtime_start(c_uint, Longs, Longs, Longs) -> bool;
+    "a loop of a rare kind":
+    GOMP_loop_static_start(c_long, c_long, c_long, c_long, Longs, Longs) -> bool;
+    GOMP_loop_ull_static_start(bool, u64, u64, u64, u64, Unsigned, Unsigned) -> bool;
+    "a target":
+    GOMP_teams(c_uint, c_uint);
+    GOMP_target_ext(c_int, Data, usize, *mut Data, *mut usize, *mut u16, c_uint, *mut Data, *mut Data);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn omp_get_thread_num() -> c_int {
-    if region::is_real() {
+    if is_real() {
         return real!(omp_get_thread_num: fn() -> c_int)();
     }
     region::place().0 as c_int
@@ -193,7 +409,7 @@ pub unsafe extern "C" fn omp_get_thread_num() -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn omp_get_num_threads() -> c_int {
-    if region::is_real() {
+    if is_real() {
         return real!(omp_get_num_threads: fn() -> c_int)();
     }
     region::place().1 as c_int
@@ -201,7 +417,7 @@ pub unsafe extern "C" fn omp_get_num_threads() -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn omp_in_parallel() -> c_int {
-    if region::is_real() {
+    if is_real() {
         return real!(omp_in_parallel: fn() -> c_int)();
     }
     1
@@ -230,16 +446,34 @@ pub unsafe extern "C" fn omp_set_num_threads(threads: c_int) {
 
 /// Threads of the program's own would be missing in the memory that is taken as the base.
 #[no_mangle]
-pub unsafe extern "C" fn pthread_create(
-    thread: *mut c_ulong, attr: *const c_void, start: crate::sys::Start, data: *mut c_void,
-) -> c_int {
-    let real = real!(pthread_create: fn(*mut c_ulong, *const c_void, crate::sys::Start, *mut c_void) -> c_int);
-    let done = real(thread, attr, start, data);
+pub unsafe extern "C" fn pthread_create(thread: *mut c_ulong, attr: *const c_void, start: Start, data: Data) -> c_int {
+    let done = real!(pthread_create: fn(*mut c_ulong, *const c_void, Start, Data) -> c_int)(thread, attr, start, data);
     if done == 0 {
-        crate::world::add_stack(*thread);
-        if !crate::is_known(start as usize) {
+        world::add_stack(*thread);
+        if !is_known(start as usize) {
             region::keep_out();
         }
     }
     done
+}
+
+/// System calls that write to the program's memory. In a copy the kernel would refuse where a write is watched.
+macro_rules! writes {
+    ($($name:ident($($arg:ident: $of:ty),*) -> $back:ty, $at:expr, $len:expr;)*) => {$(
+        #[no_mangle]
+        pub unsafe extern "C" fn $name($($arg: $of),*) -> $back {
+            if region::is_split() {
+                threads::will_write($at as usize, $len);
+            }
+            real!($name: fn($($of),*) -> $back)($($arg),*)
+        }
+    )*};
+}
+
+writes! {
+    read(file: c_int, to: Data, len: usize) -> isize, to, len;
+    pread(file: c_int, to: Data, len: usize, at: i64) -> isize, to, len;
+    pread64(file: c_int, to: Data, len: usize, at: i64) -> isize, to, len;
+    recv(file: c_int, to: Data, len: usize, flags: c_int) -> isize, to, len;
+    fread(to: Data, size: usize, count: usize, file: Data) -> usize, to, size.saturating_mul(count);
 }

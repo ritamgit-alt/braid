@@ -4,13 +4,12 @@
 //! thread of the program serves them all. It is made once and stays, as a thread that came and went would leave
 //! its stack behind in the C library's lists, among the memory that is merged.
 //!
-//! A copy asks for pieces of the loop until none is left. Then it asks for its turn: what comes after a loop, like
-//! adding a partial sum to the total, is done by one copy at a time, each on top of what the others did there. At
-//! last it hands in what it changed in the loop, and apart from that what it changed in its turn.
+//! A copy asks for pieces of the work until none is left. Then it hands in what it changed, and its threads as they
+//! are where they stopped.
 
 use crate::sys::*;
+use crate::threads::Thread;
 use braid::Patch;
-use std::collections::VecDeque;
 use std::ffi::{c_int, c_void};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -21,23 +20,23 @@ use std::time::{Duration, Instant};
 
 const HELLO: u8 = 1;
 const TAKE: u8 = 2;
-const TURN: u8 = 3;
-const DONE: u8 = 4;
-const FAILED: u8 = 5;
+const DONE: u8 = 3;
+const FAILED: u8 = 4;
 pub type Token = [u8; 16];
 /// From one number to before another.
 pub type Piece = (u64, u64);
 
 /// What a copy hands in at its end.
 pub struct Done {
-    /// What it changed in the loop, and what in its turn.
-    pub patches: [Patch; 2],
+    pub patch: Patch,
     /// Its new memory: from where on, and what is in it.
     pub heap: (usize, Vec<u8>),
     /// What it wanted to free of the program's.
     pub freed: Vec<usize>,
     /// What it printed, and what it wrote to standard error.
     pub said: [Vec<u8>; 2],
+    /// The threads that went on there, and what is on their stacks.
+    pub threads: Vec<(Thread, Vec<u8>)>,
 }
 
 #[derive(Default)]
@@ -54,9 +53,6 @@ pub struct Board {
     /// The copies whose links have ended, and in which life.
     pub gone: Vec<(u32, u32)>,
     pub failed: Option<String>,
-    /// What was changed in the turns so far, in order.
-    ends: Vec<Vec<u8>>,
-    turn: Option<u32>,
     token: Token,
     most: u64,
 }
@@ -105,9 +101,9 @@ impl Board {
         self.lives[number as usize]
     }
 
-    /// What was changed in the turns, in the order they had. Only the copies' last lives are among them.
-    pub fn turns(&self) -> Vec<Patch> {
-        self.ends.iter().filter_map(|end| Patch::decode(end)).collect()
+    /// How many pieces were taken, or None if they are not the first ones. All others are left.
+    pub fn taken(&self) -> Option<u64> {
+        self.back.is_empty().then_some(self.next)
     }
 
     /// The copies that have not handed in what they did.
@@ -128,6 +124,7 @@ pub struct Hub {
     board: Mutex<Board>,
     news: Condvar,
     order: Mutex<Option<Order>>,
+    heard: Condvar,
     wake: UnixStream,
 }
 
@@ -138,7 +135,7 @@ pub fn hub() -> &'static Hub {
     HUB.get_or_init(|| {
         let (wake, woken) = UnixStream::pair().expect("no pair of sockets");
         std::thread::Builder::new().name("braid".into()).spawn(move || serve(woken)).expect("no thread");
-        Hub { board: Mutex::default(), news: Condvar::new(), order: Mutex::new(None), wake }
+        Hub { board: Mutex::default(), news: Condvar::new(), order: Mutex::new(None), heard: Condvar::new(), wake }
     })
 }
 
@@ -160,7 +157,7 @@ impl Hub {
         *place = Some(order);
         (&self.wake).write_all(&[0]).expect("the thread that serves the copies is gone");
         while place.is_some() {
-            place = self.news.wait_timeout(place, Duration::from_millis(50)).unwrap().0;
+            place = self.heard.wait_timeout(place, Duration::from_millis(50)).unwrap().0;
         }
     }
 
@@ -180,7 +177,6 @@ struct Link {
     who: Option<(u32, u32)>,
     input: Vec<u8>,
     output: Vec<u8>,
-    waits: bool,
 }
 
 fn serve(woken: UnixStream) {
@@ -192,7 +188,6 @@ fn serve(woken: UnixStream) {
     };
     let (mut listener, mut here): (Option<TcpListener>, Option<Here>) = (None, None);
     let mut links: Vec<Link> = Vec::new();
-    let mut queue: VecDeque<u32> = VecDeque::new();
     let minute = Duration::from_secs(60);
     let mut word = Instant::now() + minute;
     loop {
@@ -217,8 +212,7 @@ fn serve(woken: UnixStream) {
                 None => {}
             }
             links.clear();
-            queue.clear();
-            hub.news.notify_all();
+            hub.heard.notify_all();
             continue;
         }
         let mut board = hub.board();
@@ -226,33 +220,20 @@ fn serve(woken: UnixStream) {
         links.retain_mut(|link| {
             let found = files[2 + at].found;
             at += 1;
-            if found == 0 || link.step(&mut board, &mut queue).is_ok() {
+            if found == 0 || link.step(&mut board).is_ok() {
                 return true;
             }
             if let Some((number, life)) = link.who {
-                queue.retain(|it| *it != number);
-                if board.turn == Some(number) {
-                    board.turn = None;
-                }
                 if board.life(number) == life && board.done[number as usize].is_none() {
                     board.gone.push((number, life));
                 }
             }
             false
         });
-        while board.turn.is_none() {
-            let Some(number) = queue.pop_front() else { break };
-            let who = Some((number, board.life(number)));
-            if let Some(link) = links.iter_mut().find(|link| link.waits && link.who == who) {
-                link.waits = false;
-                board.turn = Some(number);
-                link.answer(&board.ends.iter().map(Vec::as_slice).collect::<Vec<_>>());
-            }
-        }
         if files[1].found != 0 {
             while let Some(Ok((stream, _))) = listener.as_ref().map(TcpListener::accept) {
                 if stream.set_nonblocking(true).is_ok() && ask_for_life(&stream) {
-                    links.push(Link { stream, who: None, input: Vec::new(), output: Vec::new(), waits: false });
+                    links.push(Link { stream, who: None, input: Vec::new(), output: Vec::new() });
                 }
             }
         }
@@ -262,7 +243,7 @@ fn serve(woken: UnixStream) {
 
 impl Link {
     /// Reads and writes what it can without waiting.
-    fn step(&mut self, board: &mut Board, queue: &mut VecDeque<u32>) -> io::Result<()> {
+    fn step(&mut self, board: &mut Board) -> io::Result<()> {
         /// So that a long report holds up nobody.
         const AT_ONCE: usize = 4 << 20;
         self.write()?;
@@ -282,7 +263,7 @@ impl Link {
             let need = want - self.input.len();
             if need == 0 {
                 let message = std::mem::take(&mut self.input);
-                self.hear(&message[8..], board, queue).ok_or(io::ErrorKind::InvalidData)?;
+                self.hear(&message[8..], board).ok_or(io::ErrorKind::InvalidData)?;
                 self.write()?;
                 continue;
             }
@@ -320,7 +301,7 @@ impl Link {
     }
 
     /// None if it makes no sense, or comes from a copy that was given up.
-    fn hear(&mut self, message: &[u8], board: &mut Board, queue: &mut VecDeque<u32>) -> Option<()> {
+    fn hear(&mut self, message: &[u8], board: &mut Board) -> Option<()> {
         let (kind, rest) = message.split_first()?;
         if *kind == HELLO {
             let (token, who) = rest.split_at(16.min(rest.len()));
@@ -339,21 +320,8 @@ impl Link {
                 let (start, stop) = board.take(number).unwrap_or((0, 0));
                 self.answer(&[&start.to_le_bytes(), &stop.to_le_bytes()]);
             }
-            TURN => {
-                self.waits = true;
-                queue.push_back(number);
-            }
             DONE => {
-                let parts = parts(rest)?;
-                let end = parts.get(1)?.to_vec();
-                let done = Done::read(&parts, number)?;
-                if board.turn == Some(number) {
-                    board.turn = None;
-                    if done.patches[1].changed() > 0 {
-                        board.ends.push(end);
-                    }
-                }
-                board.done[number as usize] = Some(done);
+                board.done[number as usize] = Some(Done::read(&parts(rest)?, number)?);
                 self.answer(&[b"thanks"]);
             }
             FAILED => {
@@ -391,16 +359,19 @@ fn parts(mut rest: &[u8]) -> Option<Vec<&[u8]>> {
 
 impl Done {
     fn read(parts: &[&[u8]], number: u32) -> Option<Done> {
-        let [changed, end, start, heap, freed, said, wrong] = *parts else { return None };
-        let patch = |bytes| Patch::decode(bytes).filter(|patch| patch.copy == number);
+        let [patch, start, heap, freed, said, wrong, threads @ ..] = parts else { return None };
         let numbers = |bytes: &[u8]| -> Vec<usize> {
             bytes.chunks_exact(8).map(|it| u64::from_le_bytes(it.try_into().unwrap()) as usize).collect()
         };
         Some(Done {
-            patches: [patch(changed)?, patch(end)?],
+            patch: Patch::decode(patch).filter(|patch| patch.copy == number)?,
             heap: (*numbers(start).first()?, heap.to_vec()),
             freed: numbers(freed),
             said: [said.to_vec(), wrong.to_vec()],
+            threads: threads
+                .chunks(2)
+                .map(|it| Some((Thread::from_bytes(it[0])?, it.get(1)?.to_vec())))
+                .collect::<Option<_>>()?,
         })
     }
 }
@@ -453,19 +424,13 @@ impl Rope {
         Ok((piece.0 < piece.1).then_some(piece))
     }
 
-    /// Waits until it is this copy's turn, and returns what the others did in theirs.
-    pub fn turn(&mut self) -> io::Result<Vec<Patch>> {
-        self.say(TURN, &[])?;
-        let all = self.hear()?;
-        all.iter().map(|it| Patch::decode(it).ok_or_else(|| io::ErrorKind::InvalidData.into())).collect()
-    }
-
     pub fn done(&mut self, done: &Done) -> io::Result<()> {
         let bytes = |all: &[usize]| all.iter().flat_map(|it| (*it as u64).to_le_bytes()).collect::<Vec<u8>>();
-        let [changed, end] = [0, 1].map(|which: usize| done.patches[which].encode());
-        let (start, freed) = (bytes(&[done.heap.0]), bytes(&done.freed));
-        let all = frame(&[&changed, &end, &start, &done.heap.1, &freed, &done.said[0], &done.said[1]]);
-        self.say(DONE, &all[9..])?;
+        let (patch, start, freed) = (done.patch.encode(), bytes(&[done.heap.0]), bytes(&done.freed));
+        let threads: Vec<_> = done.threads.iter().map(|(thread, stack)| (thread.as_bytes(), stack)).collect();
+        let mut all: Vec<&[u8]> = vec![&patch, &start, &done.heap.1, &freed, &done.said[0], &done.said[1]];
+        all.extend(threads.iter().flat_map(|(thread, stack)| [&thread[..], &stack[..]]));
+        self.say(DONE, &frame(&all)[9..])?;
         self.hear().map(drop)
     }
 
