@@ -1,7 +1,7 @@
 name: omp
 on:
   push:
-    paths: [omp/**, .github/workflows/omp.yml]
+    paths: [omp/**, src/**, .github/workflows/omp.yml]
 permissions:
   contents: read
 concurrency:
@@ -9,15 +9,17 @@ concurrency:
   cancel-in-progress: true
 jobs:
   linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        what:
+          - omp/test
+          - omp/get-programs /tmp/programs && BRAID_COPIES=processes BRAID_LEAST=1 omp/test-programs /tmp/programs
+          - cd omp && cargo test --release --offline && cargo clippy --offline --all-targets -- -D warnings
+    name: ${{ matrix.what }}
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
-      - run: cd omp && cargo build --release --offline && nm -D --defined-only target/release/libbraid_omp.so | awk '{print $3}' | sort | tr '\n' ' '
-      - run: omp/test
-      - run: omp/get-programs /tmp/programs && BRAID_COPIES=processes BRAID_LEAST=1 omp/test-programs /tmp/programs
-        if: always()
-      - run: cd omp && cargo test --release --offline
-        if: always()
-      - run: cd omp && cargo clippy --offline --all-targets -- -D warnings
-        if: always()
+      - run: cd omp && cargo build --release --offline
+      - run: ${{ matrix.what }}

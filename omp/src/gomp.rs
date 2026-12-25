@@ -294,17 +294,18 @@ pub unsafe extern "C" fn GOMP_critical_name_end(name: *mut Data) {
     let_go();
 }
 
-/// Locks are memory like any other, so at home the real functions do what is right. But nobody can wait there. With
-/// `$free` a try says that it has the lock.
+/// Locks are memory like any other, so at home the real functions do what is right. But nobody can wait there.
+/// `$got` says whether a try got the lock, by what it returned.
 macro_rules! locks {
-    ($($when:ident $free:literal: $set:ident($back:ty) $test:ident $unset:ident;)*) => {$(
+    ($($set:ident($back:ty) $test:ident $unset:ident, $got:expr;)*) => {$(
         #[no_mangle]
         pub unsafe extern "C" fn $set(lock: Data) -> $back {
-            if !region::$when() {
+            if !region::is_with_program() {
                 return real!($set: fn(Data) -> $back)(lock);
             }
             hold("a lock");
-            if real!($test: fn(Data) -> c_int)(lock) != $free {
+            let got: fn(c_int) -> bool = $got;
+            if !got(real!($test: fn(Data) -> c_int)(lock)) {
                 region::is_locked();
             }
             <$back>::default()
@@ -312,20 +313,20 @@ macro_rules! locks {
 
         #[no_mangle]
         pub unsafe extern "C" fn $test(lock: Data) -> c_int {
-            let ours = region::$when();
+            let (ours, got): (bool, fn(c_int) -> bool) = (region::is_with_program(), $got);
             if ours {
                 hold("a lock");
             }
-            let got = real!($test: fn(Data) -> c_int)(lock);
-            if ours && got != $free {
+            let answer = real!($test: fn(Data) -> c_int)(lock);
+            if ours && !got(answer) {
                 let_go();
             }
-            got
+            answer
         }
 
         #[no_mangle]
         pub unsafe extern "C" fn $unset(lock: Data) -> $back {
-            if region::$when() {
+            if region::is_with_program() {
                 let_go();
             }
             real!($unset: fn(Data) -> $back)(lock)
@@ -334,10 +335,10 @@ macro_rules! locks {
 }
 
 locks! {
-    is_with_program 1: omp_set_lock(()) omp_test_lock omp_unset_lock;
-    is_with_program 1: omp_set_nest_lock(()) omp_test_nest_lock omp_unset_nest_lock;
-    is_with_program 0: pthread_mutex_lock(c_int) pthread_mutex_trylock pthread_mutex_unlock;
-    is_with_program 0: pthread_spin_lock(c_int) pthread_spin_trylock pthread_spin_unlock;
+    omp_set_lock(()) omp_test_lock omp_unset_lock, |answer| answer != 0;
+    omp_set_nest_lock(()) omp_test_nest_lock omp_unset_nest_lock, |answer| answer != 0;
+    pthread_mutex_lock(c_int) pthread_mutex_trylock pthread_mutex_unlock, |answer| answer == 0;
+    pthread_spin_lock(c_int) pthread_spin_trylock pthread_spin_unlock, |answer| answer == 0;
 }
 
 /// What is left to the real library with all its threads.

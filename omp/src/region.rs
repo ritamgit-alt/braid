@@ -488,11 +488,11 @@ unsafe fn conduct(undo: &mut Undo, mut left: Option<Duration>) -> Result<(), Ref
             let body = state().code.map_or_else(String::new, |code| name(code.0));
             chat(|| format!("{body} would take {:.1} s more alone", left.as_secs_f64()));
             let start = Instant::now();
-            let (copies, changed) = split(job, &members, undo).map_err(Some)?;
+            let (copies, changed, worked) = split(job, &members, undo).map_err(Some)?;
             let took = start.elapsed();
             undo.shared += took;
-            // They came back soon, with almost nothing done.
-            if took < left / (2 * copies) && state().threads.iter().any(|thread| thread.stop == Stop::Home) {
+            // Soon there was no thread left that could go on, with almost nothing done.
+            if worked < left / (2 * copies) && state().threads.iter().any(|thread| thread.stop == Stop::Home) {
                 return Err(Some("again and again its threads do what only one can do at a time".into()));
             }
             let took = took.as_secs_f64();
@@ -725,10 +725,13 @@ pub unsafe fn inside(body: Body, data: *mut c_void, turns: Option<Loop>) {
     thread().inner = before;
 }
 
-/// Shares the work with copies, and brings all together. Returns how many there were and how much they changed.
-unsafe fn split(job: Job, members: &[usize], undo: &mut Undo) -> Result<(u32, usize), String> {
+/// Shares the work with copies, and brings all together. Returns how many there were, how much they changed, and how
+/// long there was something to do for the program itself.
+unsafe fn split(job: Job, members: &[usize], undo: &mut Undo) -> Result<(u32, usize, Duration), String> {
     let hub = hub();
     let start = Instant::now();
+    // What is still to be written would be written by every copy, and changes the program's memory.
+    sys::fflush(null_mut());
     undo.settle()?;
     chat(|| format!("its memory was taken as the base in {} ms", start.elapsed().as_millis()));
     let copies = COPIES.load(Relaxed).min(members.len() as u32);
@@ -751,8 +754,6 @@ unsafe fn split(job: Job, members: &[usize], undo: &mut Undo) -> Result<(u32, us
         }
     };
     state.shared = if let Job::Pieces(place) = job { Some(place) } else { None };
-    // What is still to be written would be written by every copy.
-    sys::fflush(null_mut());
     let start = Instant::now();
     let who = match home.fork(copies) {
         Ok(who) => who,
@@ -771,7 +772,9 @@ unsafe fn split(job: Job, members: &[usize], undo: &mut Undo) -> Result<(u32, us
     hub.open(Board::new(copies, count, 1, token, most), gate, home.sign_of_life());
     state.role = Role::Program { home, made: vec![0; copies as usize] };
     let mark = MARK.swap(TEAM[0].with(|blocks| blocks.used), Relaxed);
-    let done = share(job, members, 0).and_then(|_| self::state().join(job, undo));
+    let start = Instant::now();
+    let done = share(job, members, 0).map(|_| start.elapsed());
+    let done = done.and_then(|worked| Ok((copies, self::state().join(job, undo)?, worked)));
     MARK.store(mark, Relaxed);
     hub.close();
     let state = self::state();
@@ -779,7 +782,7 @@ unsafe fn split(job: Job, members: &[usize], undo: &mut Undo) -> Result<(u32, us
     if let Role::Program { mut home, .. } = std::mem::replace(&mut state.role, Role::Nobody) {
         home.stop(done.is_ok());
     }
-    done.map(|changed| (copies, changed))
+    done
 }
 
 /// Does this member's share. Returns the threads that went on here.

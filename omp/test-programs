@@ -21,7 +21,7 @@ both() {
     code=0
     timeout 100 "$here/braid" "$copies" "./$name" "$@" > split 2> said || code=$?
     split=$(seconds "$start") many="$(result split), ended with $code"
-    tr '\r' '\n' < said | grep '^braid: ' | cut -c1-200 || true
+    grep -ao 'braid: .*' said | cut -c1-200 || true
     echo "$name: $alone s with a thread on each of $(nproc) processors, $split s in $copies copies"
     echo "    $one / $many"
     if [ "$one" != "$many" ] || ! grep -aq ' came home' said; then echo "WRONG $name"; failed=1; fi

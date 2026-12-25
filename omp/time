@@ -26,7 +26,8 @@ def run(before, name, work):
     done = subprocess.run([*before, f"./{name}", *PROGRAMS[name][0](work)], capture_output=True,
                           env=os.environ | {"BRAID_LOG": "1"})
     took = time.monotonic() - start
-    said = [line for line in re.split("[\r\n]", done.stderr.decode()) if line.startswith("braid: ")]
+    # The program may have left the cursor in the middle of a line.
+    said = re.findall("braid: .*", done.stderr.decode())
     if picture.exists():
         return took, (done.returncode, hash(picture.read_bytes())), said
     found = re.search(rb"Verification checksum: \d+", done.stdout)
