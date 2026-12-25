@@ -1,0 +1,31 @@
+# Runs a program that got stuck once again and again, with the library of that time and the one of now.
+name: hunt
+on:
+  push:
+    paths: [.github/workflows/hunt.yml]
+permissions:
+  contents: read
+jobs:
+  hunt:
+    strategy:
+      fail-fast: false
+      matrix:
+        commit: [468c1f0, HEAD]
+        run: [A sp 8 60, W sp 90 20]
+    name: ${{ matrix.commit }} ${{ matrix.run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: |
+          (sudo apt-get -qq update && sudo apt-get -qq install -y gdb) > /dev/null
+          git worktree add -q --detach /tmp/then ${{ matrix.commit }}
+          (cd /tmp/then/omp && cargo build --release --offline)
+          set -- ${{ matrix.run }}
+          omp/get-nas /tmp/nas "$1" "$2"
+          lscpu | grep 'Model name'
+          cd /tmp/nas
+          export BRAID_OMP=/tmp/then/omp/target/release/libbraid_omp.so BRAID_LOG=1 BRAID_LEAST=0.5 BRAID_THREADS=16
+          "$GITHUB_WORKSPACE/infra/hunt" "$3" "$4" "$GITHUB_WORKSPACE/omp/braid" 4 "./$2"
