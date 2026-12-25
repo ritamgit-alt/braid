@@ -53,11 +53,15 @@ for name, (_, work) in PROGRAMS.items():
         more = run(None, name, 3 * work)[0]
         work = max(1, round(work * (1 + 2 * (seconds - first) / max(more - first, 0.01))))
     times, said, results = {it: [] for it in [None, *libraries]}, {}, set()
-    for _ in range(rounds):
-        for library, all in times.items():
+    for turn in range(rounds):
+        # What runs second may find servers that are still warm, so the libraries change places.
+        order = [None, *libraries[::-1 if turn % 2 else 1]]
+        for library in order[1 if turn and len(libraries) > 1 else 0:]:
             took, result, said[library] = run(library, name, work)
-            all.append(took)
+            times[library].append(took)
             results.add(result)
+            if len(libraries) > 1:
+                print(f"{name} {took:.1f} s {library and library.stem}", *said[library], sep="\n    ", flush=True)
     plain = times.pop(None)
     for library, split in times.items():
         one, many = statistics.median(plain), statistics.median(split)

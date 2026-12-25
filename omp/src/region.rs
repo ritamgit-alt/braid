@@ -854,14 +854,17 @@ unsafe fn split(job: Job, members: &[usize], undo: &mut Undo) -> Result<(u32, us
         let copy = Copy { job, members: members.to_vec(), home, who, port, token };
         threads::leave_for(be_a_copy, Box::into_raw(Box::new(copy)).cast());
     }
-    chat(|| format!("it was forked in {} ms", start.elapsed().as_millis()));
+    let forked = Instant::now();
+    chat(|| format!("it was forked in {} ms", (forked - start).as_millis()));
     let most = state.world.as_ref().map_or(0, World::most) + (1 << 36);
     hub.open(Board::new(copies, count, 1, token, most), gate, home.sign_of_life());
     state.role = Role::Program { home, made: vec![0; copies as usize] };
     let mark = MARK.swap(TEAM[0].with(|blocks| blocks.used), Relaxed);
-    let start = Instant::now();
-    let done = share(job, members, 0).map(|_| start.elapsed());
-    let done = done.and_then(|worked| Ok((copies, self::state().join(job, undo)?, worked)));
+    let done = share(job, members, 0).map(|_| Instant::now()).and_then(|ended| {
+        let bytes = self::state().join(job, undo)?;
+        chat(|| format!("when each one worked, and its pieces: {}", hub.board().story(start, [forked, ended])));
+        Ok((copies, bytes, ended - forked))
+    });
     MARK.store(mark, Relaxed);
     hub.close();
     let state = self::state();

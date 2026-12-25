@@ -107,7 +107,7 @@ jobs:
               infra/test-mixed
           elif ${{ inputs.omp }}; then
               mkdir built && tar -xzf linux/omp.tar.gz -C built programs && tar -xzf linux/omp.tar.gz omp
-              PROGRAMS='${{ inputs.programs }}' infra/test-omp-speed
+              ROUNDS=${{ inputs.other && 6 || 3 }} PROGRAMS='${{ inputs.programs }}' infra/test-omp-speed
           else
               FORKS=30 infra/test-fork
           fi

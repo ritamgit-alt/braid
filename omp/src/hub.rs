@@ -51,6 +51,8 @@ pub struct Board {
     took: Vec<Vec<Piece>>,
     lives: Vec<u32>,
     pub done: Vec<Option<Done>>,
+    /// When each copy came, and when it was done.
+    times: Vec<[Option<Instant>; 2]>,
     /// The copies whose links have ended, and in which life.
     pub gone: Vec<(u32, u32)>,
     pub failed: Option<String>,
@@ -66,6 +68,7 @@ impl Board {
             took: all().map(|_| Vec::new()).collect(),
             lives: vec![0; copies as usize],
             done: all().map(|_| None).collect(),
+            times: vec![[None; 2]; copies as usize],
             ..Board::default()
         }
     }
@@ -105,6 +108,18 @@ impl Board {
     /// How many pieces were taken, or None if they are not the first ones. All others are left.
     pub fn taken(&self) -> Option<u64> {
         self.back.is_empty().then_some(self.next)
+    }
+
+    /// From when to when each one worked, in seconds after `start`, and how many pieces it had. The program came and
+    /// was done at `own`.
+    pub fn story(&self, start: Instant, own: [Instant; 2]) -> String {
+        let all = self.took.iter().zip(&self.times).enumerate().map(|(number, (took, times))| {
+            let times = if number == 0 { own.map(Some) } else { *times };
+            let [came, done] = times.map(|it| it.map_or(0.0, |at| at.duration_since(start).as_secs_f64()));
+            let pieces: u64 = took.iter().map(|piece| piece.1 - piece.0).sum();
+            format!("{came:.1}-{done:.1} s: {pieces}")
+        });
+        all.collect::<Vec<_>>().join(", ")
     }
 
     /// The copies that have not handed in what they did.
@@ -313,6 +328,9 @@ impl Link {
             let life = u32::from_le_bytes(who.get(4..)?.try_into().ok()?);
             let good = token == board.token && (1..board.copies).contains(&number) && board.life(number) == life;
             self.who = good.then_some((number, life));
+            if good {
+                board.times[number as usize] = [Some(Instant::now()), None];
+            }
             return good.then_some(());
         }
         let (number, life) = self.who?;
@@ -326,6 +344,7 @@ impl Link {
             }
             DONE => {
                 board.done[number as usize] = Some(Done::read(&parts(rest)?, number)?);
+                board.times[number as usize][1] = Some(Instant::now());
                 self.answer(&[b"thanks"]);
             }
             FAILED => {
