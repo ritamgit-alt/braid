@@ -8,6 +8,7 @@
 //! The unit is the byte, as in C, where two threads may write neighbouring bytes of one word. If two copies
 //! changed the same byte the program would have a race with threads, or it uses atomics. Then nothing is merged.
 
+use crate::hub::LISTENER;
 use crate::sys::*;
 use crate::{heap, sys};
 use braid::arena::is_written;
@@ -17,7 +18,8 @@ use std::ffi::{c_int, c_void, CStr};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::sync::Mutex;
+use std::sync::{atomic::Ordering::Relaxed, Mutex};
+use std::time::{Duration, Instant};
 use std::{ptr, slice};
 
 /// As much as the file can hold. It takes only what is in it.
@@ -76,6 +78,47 @@ pub fn remember_early() {
     let theirs = objects().1;
     let early = maps().unwrap_or_default().into_iter().filter(|it| it.is_ours() && it.path.is_empty());
     *EARLY.lock().unwrap() = early.flat_map(|it| without(it.span, &theirs)).collect();
+}
+
+/// Waits until the real library's threads sleep. When a region is over for the program they are still on their way to
+/// where they wait for the next one, and sign in there. If one did that while the memory is copied and put elsewhere,
+/// it would be lost, and all would wait for that thread forever.
+fn wait_for_rest() -> Result<(), String> {
+    let until = Instant::now() + Duration::from_millis(500);
+    let mut before = None;
+    loop {
+        let now = sleepers();
+        // Twice the same: one that slept when it was looked at may have been woken by one that was looked at later.
+        if now.is_some() && now == before {
+            return Ok(());
+        }
+        if Instant::now() > until {
+            return Err("its other threads don't go to sleep after a region, as with OMP_WAIT_POLICY=active".into());
+        }
+        before = now;
+        std::thread::sleep(Duration::from_micros(50));
+    }
+}
+
+/// Where each of the other threads sleeps, or None if one does not, or not as if it waited for others.
+fn sleepers() -> Option<Vec<(c_int, String)>> {
+    const FUTEX: &str = "202";
+    let awake = [unsafe { gettid() }, LISTENER.load(Relaxed)];
+    let mut all = Vec::new();
+    for task in fs::read_dir("/proc/self/task").ok()? {
+        let number: c_int = task.ok()?.file_name().to_str()?.parse().ok()?;
+        if awake.contains(&number) {
+            continue;
+        }
+        // The number of the system call that it is in and what it was given, or `running`.
+        let call = fs::read_to_string(format!("/proc/self/task/{number}/syscall")).ok()?;
+        let mut words = call.split(' ');
+        if words.next()? != FUTEX {
+            return None;
+        }
+        all.push((number, words.next()?.to_owned()));
+    }
+    Some(all)
 }
 
 struct Mapped {
@@ -227,6 +270,7 @@ impl World {
 
     /// Finds the pieces. The kernel knows best what the program has mapped by now.
     fn look(&mut self, caller: usize) -> Result<(), String> {
+        wait_for_rest()?;
         let threads = fs::read_dir("/proc/self/task").map_or(0, |all| all.count());
         let stacks = STACKS.lock().unwrap().clone();
         if threads != stacks.len() + 1 {

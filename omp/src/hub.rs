@@ -15,6 +15,7 @@ use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -129,6 +130,8 @@ pub struct Hub {
 }
 
 static HUB: OnceLock<Hub> = OnceLock::new();
+/// The kernel's number of the thread that listens.
+pub static LISTENER: AtomicI32 = AtomicI32::new(0);
 
 /// Starts the thread, if it does not run yet. That has to be before the memory is looked at.
 pub fn hub() -> &'static Hub {
@@ -180,6 +183,7 @@ struct Link {
 }
 
 fn serve(woken: UnixStream) {
+    LISTENER.store(unsafe { gettid() }, Relaxed);
     let hub = loop {
         match HUB.get() {
             Some(hub) => break hub,

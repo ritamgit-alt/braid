@@ -1,8 +1,8 @@
-# Runs a program that got stuck once again and again, with the library of that time and the one of now.
+# Runs programs that got stuck now and then again and again, with this library and the last one that had the mistake.
 name: hunt
 on:
   push:
-    paths: [.github/workflows/hunt.yml]
+    paths: [.github/workflows/hunt.yml, infra/hunt]
 permissions:
   contents: read
 jobs:
@@ -10,22 +10,26 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        commit: [468c1f0, HEAD]
-        run: [A sp 8 60, W sp 90 20]
-    name: ${{ matrix.commit }} ${{ matrix.run }}
+        # A commit, a program, how often, and after how many seconds it is stuck.
+        run: [HEAD sp 120 20, HEAD sp 121 20, HEAD rest 60 20, 1970697 rest 6 15]
+    name: ${{ matrix.run }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - run: |
-          (sudo apt-get -qq update && sudo apt-get -qq install -y gdb) > /dev/null
-          git worktree add -q --detach /tmp/then ${{ matrix.commit }}
-          (cd /tmp/then/omp && cargo build --release --offline)
           set -- ${{ matrix.run }}
-          omp/get-nas /tmp/nas "$1" "$2"
+          (sudo apt-get -qq update && sudo apt-get -qq install -y gdb) > /dev/null
+          git worktree add -q --detach /tmp/then "$1"
+          (cd /tmp/then/omp && cargo build --release --offline)
+          mkdir /tmp/programs
+          if [ "$2" = sp ]; then
+              omp/get-nas /tmp/programs W sp
+          else
+              g++ -O2 -fopenmp "omp/tests/$2.cpp" -o "/tmp/programs/$2"
+          fi
           lscpu | grep 'Model name'
-          cd /tmp/nas
           export BRAID_OMP=/tmp/then/omp/target/release/libbraid_omp.so BRAID_LOG=1 BRAID_LEAST=0.5 BRAID_THREADS=16
-          "$GITHUB_WORKSPACE/infra/hunt" "$3" "$4" "$GITHUB_WORKSPACE/omp/braid" 4 "./$2"
+          infra/hunt "$3" "$4" omp/braid 4 "/tmp/programs/$2"

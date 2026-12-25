@@ -49,6 +49,7 @@ real threads. Braid says why, and doesn't try that region again:
 | A critical section, lock or file in every turn of a dynamic loop | Seen in the first 0.3 s, before anything is split |
 | Threads that wait for each other in loops of their own | All registers stay the same for 2 s |
 | Tasks, ordered loops, GPU code | libgomp's functions for them are called |
+| Threads that don't sleep between regions (`OMP_WAIT_POLICY=active`) | The kernel says so. They could change memory while it is copied |
 | A copy is lost | It is made again, twice at most |
 | Braid's service doesn't answer | Nothing is split for ten times as long as it waited, and then it asks again |
 
