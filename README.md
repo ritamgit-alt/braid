@@ -32,6 +32,7 @@ python3 examples/render.py --copies 8 --out examples/render.png
 ```
 
 The picture has the same bytes for any number of copies. The last word of the output is its hash.
+`python3 examples/conflict.py` shows what happens when two copies change the same number.
 
 ## Programs that don't know of Braid
 
