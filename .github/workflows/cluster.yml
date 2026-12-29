@@ -9,6 +9,8 @@ on:
     inputs:
       mixed: { type: boolean, default: false }
       omp: { type: boolean, default: false }
+      # Record what the video shows.
+      film: { type: boolean, default: false }
 permissions:
   contents: read
   actions: read
@@ -35,7 +37,7 @@ jobs:
           (cd braidd && cargo build --release --target x86_64-unknown-linux-gnu)
           wait $!
           mkdir linux && cp python/braid/libbraid.so braidd/target/x86_64-unknown-linux-gnu/release/braidd linux/
-      - if: inputs.omp
+      - if: inputs.omp || inputs.film
         run: |
           docker run --rm -v "$PWD:/braid" -w /braid rust:1.71-bookworm infra/build-omp "$(id -u)" C
           tar -czf linux/omp.tar.gz omp/target/release/libbraid_omp.so -C built programs/{smallpt,XSBench,RSBench,ep}
@@ -99,26 +101,34 @@ jobs:
           elif ${{ inputs.omp }}; then
               mkdir built && tar -xzf linux/omp.tar.gz -C built programs && tar -xzf linux/omp.tar.gz omp
               infra/test-omp-speed
+          elif ${{ inputs.film }}; then
+              mkdir built && tar -xzf linux/omp.tar.gz -C built programs && tar -xzf linux/omp.tar.gz omp
+              infra/film film
           else
               FORKS=30 infra/test-fork
           fi
-      - if: steps.met.outputs.role == 'control' && !inputs.mixed && !inputs.omp
+      - if: steps.met.outputs.role == 'control' && !inputs.mixed && !inputs.omp && !inputs.film
         env:
           WORKERS: ${{ steps.met.outputs.workers }}
         run: |
           . ~/virtax/env
           infra/timeline journals
-      - if: always() && steps.met.outputs.role == 'control' && !inputs.mixed && !inputs.omp
+      - if: always() && steps.met.outputs.role == 'control' && !inputs.mixed && !inputs.omp && !inputs.film
         uses: actions/upload-artifact@v4
         with:
           name: journals
           path: journals
-      - if: steps.met.outputs.role == 'control' && !inputs.mixed && !inputs.omp
+      - if: steps.met.outputs.role == 'control' && !inputs.mixed && !inputs.omp && !inputs.film
         run: |
           . ~/virtax/env
           ROUNDS=2 infra/test-speed
           echo '== a longer job'
           SECONDS_ALONE=180 ROUNDS=1 infra/test-speed
+      - if: always() && steps.met.outputs.role == 'control' && inputs.film
+        uses: actions/upload-artifact@v4
+        with:
+          name: film
+          path: film
       - if: always() && steps.met.outputs.role == 'control'
         env:
           WORKERS: ${{ steps.met.outputs.workers }}

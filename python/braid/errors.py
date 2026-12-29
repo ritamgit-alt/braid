@@ -9,7 +9,8 @@ class Conflict(Error):
         self.array, self.index, self.copies = array, index, copies
         place = ", ".join(map(str, index))
         who = ", ".join(map(str, copies[:-1])) + f" and {copies[-1]}"
-        super().__init__(f"copies {who} all changed {array}[{place}]")
+        all = "both" if len(copies) == 2 else "all"
+        super().__init__(f"copies {who} {all} changed {array}[{place}]")
 
 
 class CopyFailed(Error):

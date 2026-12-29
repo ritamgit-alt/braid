@@ -1,0 +1,30 @@
+#!/bin/bash
+# Records what the video shows, TAKES times, in the directory given: see infra/film.py. The programs come from
+# omp/get-programs, in BUILT.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+to=$1 built=${BUILT:-built}
+
+id() { jq -r .id; }
+net=$(vx network create --name film --json | id)
+boot=$(vx disk from-image docker.io/library/python:3.12-slim --name film-boot --json | id)
+vx disk wait "$boot"
+machine=$(vx machine create "$boot" --name program --cpus 2 --memory 1G --net "eth0=$net" --wait --json \
+    -- sleep infinity | id)
+in_it() { vx machine exec --no-terminal "$machine" "$@"; }
+trap 'echo "== the service said"; infra/on-workers sudo tail -n 60 /var/lib/virtax/services/host/braid/log' ERR
+tar -cz python examples infra omp/braid omp/target/release/libbraid_omp.so \
+    -C "$built/.." "$(basename "$built")/programs/smallpt" |
+    vx machine exec --no-terminal --input "$machine" -- sh -c 'mkdir /braid && tar -xz -C /braid'
+in_it -- pip install --quiet --root-user-action=ignore numpy
+in_it -- sh -c 'apt-get -qq update && apt-get -qq install -y libgomp1 > /dev/null'
+vx node list
+for take in $(seq "${TAKES:-2}"); do
+    echo "== take $take"
+    python3 infra/film.py "$to/take-$take" "$machine"
+    for shot in conflict alone six lost threads braid; do
+        echo "-- $shot"
+        jq -r 'select(.[1] != "machines") | "\(.[0])  \(.[1])  \(.[2] | tostring | .[-300:])"' \
+            "$to/take-$take/$shot.jsonl" | tail -n 14
+    done
+done

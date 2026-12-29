@@ -1,0 +1,13 @@
+# Records what the video shows, on three workers.
+name: film
+on:
+  push:
+    paths: [infra/film, infra/film.py, infra/film-rows.py, .github/workflows/film.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  cluster:
+    uses: ./.github/workflows/cluster.yml
+    with:
+      film: true
