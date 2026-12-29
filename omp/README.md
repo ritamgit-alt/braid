@@ -57,6 +57,8 @@ real threads. Braid says why, and doesn't try that region again:
 
 - **A region has to take long.** Less than 3 s of work for one processor is never split (`BRAID_LEAST`), as a fork takes
   0.1 to 7 s, depending on how much memory has to travel. Programs with thousands of short regions gain nothing.
+- **A program's first fork is the slowest.** In two recordings of smallpt on 30 December 2026 (`infra/film`), all six
+  copies worked only 13 and 21 s after the start. So it was 1.7 and 1.4 times as fast on three workers, not 2.14.
 - Copies have one processor's worth of work each. Ask for as many as the cluster has processors.
 - The program sees 4 threads for each copy (`BRAID_THREADS`), so that uneven work spreads better.
 - **A program whose threads have variables of their own** (`threadprivate`, `thread_local`) keeps the number of threads
