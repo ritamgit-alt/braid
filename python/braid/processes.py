@@ -24,6 +24,8 @@ class Processes:
         self._point = self._keeper = None
         #: How often this copy was lost before.
         self.life = 0
+        #: A program with processes as copies has no other machine to go on in.
+        self.moved = False
 
     def fork(self, copies, again=0):
         """Returns 0 in the program itself, and in each copy its number, from 1.

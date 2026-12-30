@@ -9,6 +9,9 @@ may tell it which one it is. It asks "who am I?" over and over, each time on a n
 `braidd` only says once the freeze is over. A copy that wakes in the middle of a question gets no
 answer, because its address is a new one. It gives up soon, and asks again.
 
+If the server that the program runs on is lost, `braidd` on another one starts the program again from that same
+moment. It then hears that it is number 0, in a machine with another address, and goes on as the program.
+
 `braidd` can end at any time. virtax starts it again after some seconds, and it goes on with the forks
 there are. So nothing here takes one missing answer for the end.
 """
@@ -46,7 +49,7 @@ def _address():
 
 
 def _on_its_own():
-    """Takes a copy out of the group of processes that the program was started in.
+    """Takes a copy, or the program in another machine, out of the group of processes that it was started in.
 
     Who started the program with `vx machine exec` is connected to the first machine only. In a copy virtax's init
     finds nobody at the other end, and ends that group: at the first thing it prints, and since 0.1.26 also without
@@ -60,6 +63,8 @@ def _on_its_own():
         # It leads the group and can't leave it. Its child can, and has all that it has.
         child = os.fork()
         if child:
+            # What stays open here would seem to be in use: the program's name in this machine, and its ports.
+            os.closerange(3, os.sysconf("SC_OPEN_MAX"))
             os._exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) & 255)
         os.setsid()
     # Nobody reads what it prints either, and then it can't be written.
@@ -87,6 +92,8 @@ class Machines:
         self._wanted = {}
         #: The program's address, until this is known to be a copy and on its own.
         self._before = None
+        #: Whether this is the program, started again in another machine, as its own server was lost.
+        self.moved = False
 
     def _talk(self, line, seconds):
         with socket.create_connection((SERVICE, PORT), timeout=seconds) as it:
@@ -119,7 +126,8 @@ class Machines:
     def fork(self, copies, again=0):
         """Returns 0 in the program itself, and in each copy its number, from 1.
 
-        The service can make each copy `again`, however often, for as long as the fork is not over.
+        The service can make each copy `again`, however often, for as long as the fork is not over. If this
+        machine's server is lost, it starts the program itself again, up to `again` times.
         """
         if copies == 1:
             return 0
@@ -127,8 +135,9 @@ class Machines:
         self._forked = True
         before = self._before = _address()
         try:
-            number = self._fork(copies)
-            if number:
+            number = self._fork(copies, again)
+            self.moved = number == 0 and _address() != before
+            if number or self.moved:
                 self._leave_the_group()
             return number
         except BaseException as error:
@@ -182,11 +191,11 @@ class Machines:
             why = "another program in this machine is forked just now, and a machine has one fork at a time"
             raise Error(why) from None
 
-    def _fork(self, copies):
+    def _fork(self, copies, again=0):
         # From here on the machine can be frozen. In a copy this may be the second time it is said,
         # which is fine: a fork is asked for once, however often it is said.
         try:
-            self._insist("fork", copies, AT_FIRST)
+            self._insist("fork", f"{copies} {again}", AT_FIRST)
         except NoAnswer:
             # Maybe there is no such service at all. Then it is not waited for again, to end the fork.
             self._patience = 1

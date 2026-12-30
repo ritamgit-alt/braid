@@ -4,7 +4,8 @@
 
 Meanwhile infra/test-ends breaks something. A lost copy is made again up to AGAIN times, or as often as Braid does
 by itself. The last line is `right` or `error`, the seconds since the program asked for the fork, and which copies
-were made again. After an error Braid's array has to be as it was.
+were made again. After an error Braid's array has to be as it was. A program that was started again in another machine
+says so, and forks once more, as programs do.
 """
 
 import os
@@ -47,4 +48,11 @@ else:
     what = f"right after {time.monotonic() - start:.1f} s"
     assert made.tolist() == [row * row for row in range(rows)], made
     assert done.tolist() == [1] * rows, done
+if fork.moved:
+    made[:] = -1
+    with braid.fork(copies) as me:
+        for row in me.each(rows):
+            made[row] = row
+    assert made.tolist() == list(range(rows)), made
+    what += ", in another machine, and so was the next fork"
 print(what + "".join(f", {number} made again" for number in fork.made_again))

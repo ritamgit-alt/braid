@@ -1,0 +1,54 @@
+#!/bin/bash
+# Takes the server away that a forked program runs on. Braid's service on another one has to start the program again
+# from the point of its fork, and the result has to be right. It needs a cluster of at least three WORKERS whose
+# storage is not on them. The first of them is of no use afterwards.
+#
+# These servers can't be switched off, as each runs a job. So the first one's machines are killed all at once, and
+# nothing goes in or out of its network any more. To all others that is the same.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+copies=${COPIES:-6} work=${WORK:-40}
+read -ra all <<< "$WORKERS"
+. infra/breaking
+trap 'for at in "${all[@]:1}"; do echo "== the service on $at said"; WORKERS=$at infra/on-workers sudo tail -n 60 $log || true; done' EXIT
+
+net=$(vx network create --name fork --json | jq -r .id)
+boot=$(vx disk from-image docker.io/library/python:3.12-slim --name fork-boot --json | jq -r .id)
+vx disk wait "$boot"
+machine=$(vx machine create "$boot" --name program --on worker-0 --cpus 1 --memory 512M --net "eth0=$net" --wait --json -- sleep infinity | jq -r .id)
+tar -cz python examples infra | vx machine exec --no-terminal --input "$machine" -- sh -c 'mkdir /braid && tar -xz -C /braid'
+in_it pip install --quiet --root-user-action=ignore numpy
+
+echo "== nothing breaks"
+in_it python3 /braid/infra/ends.py "$copies" "$work" | tail -1
+
+echo "== the program's server is lost, 8 s into $work s of work"
+in_it python3 /braid/infra/ends.py "$copies" "$work" > /tmp/ends 2>&1 &
+within 30 grep -q works /tmp/ends || { cat /tmp/ends; fail "the program did not get there"; }
+began=$(now)
+sleep 8
+ssh -n -o BatchMode=yes "${all[0]}" "sudo nohup sh -c '
+    iptables -I INPUT -p udp --dport 51820 -j DROP; iptables -I OUTPUT -p udp --sport 51820 -j DROP
+    systemctl kill -s KILL virtax-worker virtax-storage; pkill -9 virtax-vmm; systemctl stop virtax-worker virtax-storage
+' > /dev/null 2>&1 &"
+
+woken() { vx machine list --json | jq -r '.machines[] | select(.labels["braid-woke-in"] and .phase == "running") | .id' | head -1; }
+wakes() { [ -n "$(woken)" ]; }
+within 90 wakes || { vx node list; vx machine list; fail "the program was not started again"; }
+echo "its program runs in another machine $(($(now) - began)) ms after it began"
+old=$machine machine=$(woken)
+vx machine list
+says() { vx machine exec --no-terminal "$machine" -- cat /tmp/braid-copy.log 2> /dev/null | tail -1; }
+ended() { says | grep -qE '^(right|error)'; }
+within $((work + 90)) ended || { says; fail "the program did not get to its end"; }
+says
+echo "all of it took $(($(now) - began)) ms, with $work s of work"
+says | grep -qE '^right .*, in another machine, and so was the next fork' || fail "that should be right"
+
+echo "== the server that is lost"
+vx node list
+[ "$(vx machine get "$old" --json | jq -r .wanted)" = stopped ] || fail "the first machine would start again with its server"
+left() { vx point list --json | jq -r '.points[].name'; vx machine list --json | jq -r '.machines[] | select(.on != "worker-0") | .name'; }
+alone() { [ "$(left)" = program ]; }
+within 90 alone || { left; fail "this was left behind"; }
+echo "== all of it went as it should"

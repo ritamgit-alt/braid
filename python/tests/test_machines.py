@@ -41,7 +41,8 @@ class Service(socketserver.ThreadingTCPServer):
             else:
                 self.id, answer = id, "ok"
         elif id == self.id and what != self.refuses:
-            answer = f"you {machine} 10.0.0.1 0" if self.frozen else "wait"
+            who = "0 10.0.0.10" if machine == str(HEIR) else f"{machine} 10.0.0.1"
+            answer = f"you {who} 0" if self.frozen else "wait"
         request.sendall(f"{answer}\n".encode())
 
 
@@ -55,6 +56,8 @@ class Frozen(Machines):
         self.leads = self.group = None
         #: For how long a copy can't reach the service. In the middle of that its group is ended.
         self.away = 0
+        #: Which machines are made: the copies, or 0 for one in which the program goes on.
+        self.numbers = [1, 2, 3]
         self.pipe = os.pipe()
 
     def _step(self):
@@ -63,9 +66,9 @@ class Frozen(Machines):
         if self.after:
             self.after -= 1
             return
-        for number in range(1, 4):
+        for number in self.numbers:
             if os.fork() == 0:
-                self.machine = number
+                self.machine = number or HEIR
                 self.after = -1
                 if self.leads:
                     os.setsid()
@@ -99,6 +102,17 @@ class Frozen(Machines):
         if not self.machine:
             self._step()
         return answer
+
+
+#: The machine in which the program is started again.
+HEIR = 9
+
+
+def wait_for(service, what, times):
+    until = time.monotonic() + 5
+    while [it for _, it in service.said].count(what) < times and time.monotonic() < until:
+        time.sleep(0.02)
+    return service.said
 
 
 def what_was_asked(line):
@@ -176,6 +190,50 @@ class Freezes(Case):
                 time.sleep(0.02)
             self.assertEqual({machine for machine, what in service.said if what == "done"}, {"1", "2", "3"})
             service.shutdown()
+
+    def test_the_program_goes_on_in_another_machine_when_its_own_is_lost(self):
+        # The service on another server starts it once more from the point of its fork, and says it is number 0.
+        warnings.simplefilter("ignore", DeprecationWarning)
+        for leads in False, True:
+            with self.subTest(leads=leads), Service() as service:
+                home = Frozen(service, 3)
+                home.leads, home.numbers, home.port = leads, [0], socket.create_server(("127.0.0.1", 0))
+                with mock.patch.object(machines, "_address", lambda: f"10.0.0.{home.machine + 1}"):
+                    number = home.fork(4, again=2)
+                self.assertEqual((number, home.moved), (0, home.machine == HEIR))
+                if home.moved:
+                    group = home.group
+                    print("the program", flush=True)
+                    if leads:
+                        os.killpg(group, signal.SIGKILL)
+                    time.sleep(0.3)
+                    home._talk("done x\n", 5)
+                    # Only this process may still have what the program had open, or its next fork is refused.
+                    home.port.close()
+                    os._exit(0 if home.host == "10.0.0.10" else 4)
+                port = home.port.getsockname()
+                home.port.close()
+                self.assertEqual(os.waitstatus_to_exitcode(os.wait()[1]), -signal.SIGKILL if leads else 0)
+                self.assertIn((str(HEIR), "done"), wait_for(service, "done", 1))
+                with self.assertRaises(OSError):
+                    socket.create_connection(port, timeout=1)
+                with open(self.printed) as file:
+                    self.assertEqual(file.read(), "the program\n")
+                os.remove(self.printed)
+                service.shutdown()
+
+    def test_the_service_hears_how_often_the_program_may_be_started_again(self):
+        class Hears(Machines):
+            said = []
+
+            def _talk(self, line, seconds):
+                self.said.append(line.split()[2:])
+                return "ok\n" if line.startswith("fork") else "you 0 10.0.0.1 0\n"
+
+        home = Hears()
+        home.fork(4, again=2)
+        self.assertEqual(home.said[0], ["4", "2"])
+        self.assertFalse(home.moved)
 
     def test_a_copy_that_can_not_find_out_who_it_is_says_so(self):
         # Without a word nobody would know that it is no more: its machine goes on.
@@ -284,7 +342,7 @@ class Freezes(Case):
         self.assertFalse(home.ended()(2))
         home._looked = 0
         home.ended()
-        self.assertEqual(home.said, ["fork 4", "who", "ended"] + 2 * ["again 2 1", "ended"])
+        self.assertEqual(home.said, ["fork 4 2", "who", "ended"] + 2 * ["again 2 1", "ended"])
         home.stop(True)
 
 

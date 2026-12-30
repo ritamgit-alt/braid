@@ -176,6 +176,10 @@ class fork:
     copy does outside of its memory, like sending a mail, can then happen twice. With `again=0` a lost copy ends
     the fork.
 
+    If the server of the program itself is lost, the program is started again on another one, from where the block
+    began, also up to `again` times. Then `moved` is true. What it prints from there on is in the new machine, in
+    /tmp/braid-copy.log, as nobody is connected to that.
+
     When a copy fails or is lost for good the program stops waiting, or stops already in the middle of its part if
     that is a loop over `each`.
     """
@@ -189,6 +193,8 @@ class fork:
         self.changed = None
         #: The numbers of the copies that were lost and made again, in that order.
         self.made_again = []
+        #: Whether the program goes on in another machine than it asked for the fork in, as its server was lost.
+        self.moved = False
         self._waiting = self._wrong = None
         self._seen, self._looked = frozenset(), 0.0
 
@@ -214,7 +220,7 @@ class fork:
             shares.close()
             self._home.stop(False)
             raise
-        self._number = number
+        self._number, self.moved = number, self._home.moved
         self._to = (self._home.host.encode(), port, token, number, self._home.life)
         if number:
             _native.gate_close(gate)

@@ -1,0 +1,14 @@
+# A forked program whose own server is taken away, on three workers.
+name: gone
+on:
+  workflow_dispatch:
+  push:
+    paths: [infra/test-gone, .github/workflows/gone.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  cluster:
+    uses: ./.github/workflows/cluster.yml
+    with:
+      gone: true

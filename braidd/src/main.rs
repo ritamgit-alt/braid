@@ -5,8 +5,8 @@
 //!
 //! | The program says | It hears |
 //! |-|-|
-//! | `fork ID COPIES` | `ok`, once the fork is under way |
-//! | `who ID`   | `wait`, or `you NUMBER ADDRESS LIFE`: 0 is the program itself, and the address is its |
+//! | `fork ID COPIES AGAIN` | `ok`, once the fork is under way. AGAIN is how often the program may be started again |
+//! | `who ID`   | `wait`, or `you NUMBER ADDRESS LIFE`: 0 is the program itself, and the address is its. It may be in another machine by then |
 //! | `ended ID` | `ended` and the numbers of the copies whose machines are gone |
 //! | `again ID NUMBER LIFE` | `ok`: the copy is lost, and is made again. Its first life was 0 |
 //! | `done ID`  | `ok`: a copy has nothing more to do, and the program has all it did |
@@ -38,6 +38,11 @@
 //! A worker keeps the memory a machine was forked from for as long as it has such a machine, and brings it
 //! from the pool again for the next one. So on every other worker one copy stays after a fork, paused, until
 //! the next fork has copies there. Then only what the program wrote since has to come.
+
+//! When the worker of a program is lost, virtax leaves its machines where they are until it is back. But the point of
+//! the program's fork is in the pool. So the service on another worker makes a machine from it, in which the program
+//! wakes in the middle of its question, and is told that it is the program. It is told so only once the point says
+//! that the fork is its own, so what that worker still knows of the fork no longer counts. All copies are made anew.
 
 mod workers;
 
@@ -106,6 +111,13 @@ const LIFE: &str = "braid-life";
 /// On a program's machine: how many more machines a fork of it may have.
 const MOST: &str = "braid-most";
 
+/// The point says how often the program may still be started again, if its worker is lost.
+const AGAIN: &str = "braid-again";
+/// A machine in which a program goes on has the fork it woke in.
+const WOKE_IN: &str = "braid-woke-in";
+/// How often a service looks whether a worker is lost. virtax says so after 30 seconds.
+const LOOK: Duration = Duration::from_secs(3);
+
 type Failure = Box<dyn Error + Send + Sync>;
 
 struct Fork {
@@ -122,6 +134,8 @@ struct Fork {
     /// Ends the fork if the program can't.
     guard: Option<AbortHandle>,
     making: Vec<JoinHandle<()>>,
+    /// How often the program may be started again.
+    again: u32,
     /// Whether another service made it, so that there may be more of it than is known here.
     adopted: bool,
 }
@@ -200,6 +214,16 @@ struct Unable {
     always: bool,
 }
 
+/// Where a program goes on that woke in a machine made from its point.
+enum Woke {
+    /// Nowhere: the machine is not such a one, or the fork is over.
+    No,
+    /// In that machine.
+    Here,
+    /// In another one, or still where it was.
+    Elsewhere,
+}
+
 struct Service {
     client: Client,
     worker: tonic::transport::Channel,
@@ -210,6 +234,10 @@ struct Service {
     unable: Mutex<HashMap<MachineId, HashSet<NodeName>>>,
     /// How many machines a fork may have besides the program's, if the program's has no label that says so.
     most: u32,
+    /// The worker that this is on.
+    here: NodeName,
+    /// The forks whose programs are waking here, and are not to be asked about twice at once.
+    waking: Mutex<HashSet<String>>,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -234,11 +262,14 @@ async fn main() -> Result<(), Failure> {
         programs: Mutex::default(),
         unable: Mutex::default(),
         most,
+        here,
+        waking: Mutex::default(),
     });
     // Before anyone can ask for a new fork, so that all there is now is of an earlier service.
-    service.take_over(&here).await?;
+    service.take_over(&service.here).await?;
     let listener = TcpListener::bind((listen, PORT)).await?;
     println!("braidd listens on {listen}:{PORT}");
+    tokio::spawn(service.clone().look_after_others());
     loop {
         match listener.accept().await {
             Ok((stream, caller)) => {
@@ -267,6 +298,10 @@ impl Service {
 
     fn unable(&self) -> MutexGuard<'_, HashMap<MachineId, HashSet<NodeName>>> {
         self.unable.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn waking(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.waking.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Does something with a fork, unless it is over.
@@ -327,15 +362,36 @@ impl Service {
                 };
             }
             // It may be a fork from before this service was started, or before the program was moved here.
-            let there_is = match self.look_for(id, &caller).await {
+            let mut there_is = match self.look_for(id, &caller).await {
                 Ok(there_is) => there_is,
                 Err(error) => return later(error),
             };
+            if !there_is && what != "end" {
+                if what == "lost" {
+                    return match self.client.machine(&caller).get().await {
+                        // It woke here and found out that it is not wanted, or could not find out.
+                        Ok(it) if it.labels.get(WOKE_IN).is_some_and(|it| it == id) => {
+                            let service = self.clone();
+                            tokio::spawn(async move { service.remove(&caller).await });
+                            Ok("ok".into())
+                        }
+                        Ok(_) => Err("that is not for you to ask".into()),
+                        Err(error) => later(error.into()),
+                    };
+                }
+                there_is = match self.wake(id, &caller, address).await {
+                    Ok(Woke::Here) => true,
+                    Ok(Woke::Elsewhere) => return Err("this program goes on in another machine".into()),
+                    Ok(Woke::No) => false,
+                    Err(error) => return later(error),
+                };
+            }
             if !there_is {
                 return match what {
                     "fork" => {
                         let copies = words.get(2).ok_or("how many copies?")?.parse()?;
-                        self.fork(id, copies, caller, address)
+                        let again = words.get(3).map_or(Ok(0), |again| again.parse())?;
+                        self.fork(id, copies, again, caller, address)
                     }
                     // Ended already, and that is what the program wants.
                     "end" => Ok("ok".into()),
@@ -404,7 +460,14 @@ impl Service {
         Ok(MachineId::from(answer.into_inner().id))
     }
 
-    fn fork(self: &Arc<Self>, id: &str, copies: u32, parent: MachineId, address: IpAddr) -> Result<String, Failure> {
+    fn fork(
+        self: &Arc<Self>,
+        id: &str,
+        copies: u32,
+        again: u32,
+        parent: MachineId,
+        address: IpAddr,
+    ) -> Result<String, Failure> {
         if !(2..=MOST_COPIES).contains(&copies) {
             return Err(format!("a fork has 2 to {MOST_COPIES} copies").into());
         }
@@ -438,6 +501,7 @@ impl Service {
             heard: Instant::now(),
             guard,
             making: vec![making],
+            again,
             adopted: false,
         };
         forks.insert(id.into(), fork);
@@ -609,8 +673,8 @@ impl Service {
 
     async fn make(self: Arc<Self>, id: &str, copies: u32) -> Result<(), Failure> {
         let ended = || Failure::from("the fork was ended");
-        let (parent, address) =
-            self.with(id, |fork| (fork.parent.clone(), fork.address.to_string())).ok_or_else(ended)?;
+        let (parent, address, again) =
+            self.with(id, |fork| (fork.parent.clone(), fork.address.to_string(), fork.again)).ok_or_else(ended)?;
         self.is_allowed(&parent, copies).await?;
         let room = self.programs().entry(parent.clone()).or_default().room.clone();
         let room = room.acquire_owned().await?;
@@ -634,7 +698,7 @@ impl Service {
         };
         let capture = self.client.machine(&parent).capture().name(format!("braid {id}"));
         let capture = capture.label(LABEL, id).label(OF, parent.as_str()).label(PROGRAM, &address);
-        let point = capture.label(COPIES, copies.to_string()).await?;
+        let point = capture.label(COPIES, copies.to_string()).label(AGAIN, again.to_string()).await?;
         // Known at once, so that it is removed whatever happens next.
         if self.with(id, |fork| fork.point = Some(point.id.clone())).is_none() {
             self.client.point(&point.id).remove().await?;
@@ -650,7 +714,21 @@ impl Service {
         self.with(id, |fork| fork.state = State::Forked).ok_or_else(ended)?;
         println!("fork {id}: the point was ready after {} ms", start.elapsed().as_millis());
 
-        let (point, workers) = (Arc::new(point), Arc::new(Mutex::new(self.workers(&parent).await?)));
+        self.all_copies(id, copies, point, &parent, address).await?;
+        println!("fork {id}: all copies ran after {} ms", start.elapsed().as_millis());
+        Ok(())
+    }
+
+    /// Makes every copy of a fork for the first time.
+    async fn all_copies(
+        self: &Arc<Self>,
+        id: &str,
+        copies: u32,
+        point: Point,
+        parent: &MachineId,
+        address: String,
+    ) -> Result<(), Failure> {
+        let (point, workers) = (Arc::new(point), Arc::new(Mutex::new(self.workers(parent).await?)));
         let mut making = JoinSet::new();
         for number in 1..copies {
             let (service, id, point) = (self.clone(), id.to_owned(), point.clone());
@@ -664,7 +742,6 @@ impl Service {
                 self.fail(id, &error);
             }
         }
-        println!("fork {id}: all copies ran after {} ms", start.elapsed().as_millis());
         Ok(())
     }
 
@@ -708,16 +785,16 @@ impl Service {
         let mut why = String::from("no worker of the cluster takes machines now");
         let mut disks = None;
         while let Some((place, patience)) = choose() {
-            if self.with(id, |_| ()).is_none() {
-                return Ok(());
-            }
+            // Not always the machine that the point was taken of.
+            let Some(parent) = self.with(id, |fork| fork.parent.clone()) else { return Ok(()) };
+            let labels = [(LABEL, id), (OF, parent.as_str())];
             let start = Instant::now();
             let ready = match disks.take() {
                 Some(ready) => ready,
-                None => self.disks(id, (number, life), point).await?,
+                None => self.disks(&name(id, (number, life)), &labels, point).await?,
             };
             let disks_after = start.elapsed().as_millis();
-            let machine = match self.create(id, (number, life), point, program, &place, &ready).await? {
+            let machine = match self.create(id, (number, life), point, &parent, program, &place, &ready).await? {
                 Ok(machine) => machine,
                 Err(full) => {
                     why = full;
@@ -779,7 +856,12 @@ impl Service {
     }
 
     /// A copy of each of the machine's disks: the one it boots from, and its other devices.
-    async fn disks(&self, id: &str, which: (u32, u32), point: &Point) -> Result<(DiskId, Vec<Device>), Failure> {
+    async fn disks(
+        &self,
+        name: &str,
+        labels: &[(&str, &str)],
+        point: &Point,
+    ) -> Result<(DiskId, Vec<Device>), Failure> {
         let mut boot = None;
         let mut devices = Vec::new();
         for device in &point.shape.devices {
@@ -789,8 +871,8 @@ impl Service {
                 }
                 Device::Block(block) => {
                     let frozen = point.disk(&block.name).ok_or("a disk of the machine is not in its point")?;
-                    let copy = self.client.disk(frozen).copy().name(name(id, which));
-                    let disk = copy.label(LABEL, id).label(OF, point.of.as_str()).wait().await?;
+                    let copy = self.client.disk(frozen).copy().name(name);
+                    let disk = labels.iter().fold(copy, |copy, (key, value)| copy.label(*key, *value)).wait().await?;
                     if block.is_boot() {
                         boot = Some(disk.id);
                     } else {
@@ -810,6 +892,7 @@ impl Service {
         id: &str,
         (number, life): (u32, u32),
         point: &Point,
+        parent: &MachineId,
         program: &str,
         place: &Place,
         (boot, devices): &(DiskId, Vec<Device>),
@@ -820,7 +903,7 @@ impl Service {
             .create_from_point(&point.id, boot)
             .name(name(id, (number, life)))
             .label(LABEL, id)
-            .label(OF, point.of.as_str())
+            .label(OF, parent.as_str())
             .label(NUMBER, number.to_string())
             .label(PROGRAM, program)
             .on(&place.on);
@@ -900,10 +983,18 @@ impl Service {
                 heard: fork.heard,
                 guard: None,
                 making: std::mem::take(&mut fork.making),
+                again: fork.again,
                 adopted: fork.adopted,
             }
         });
-        let Some(over) = over else { return };
+        let Some(mut over) = over else { return };
+        if let Some(point) = over.point.clone()
+            && let Ok(Ok(now)) = timeout(Duration::from_secs(1), self.client.point(&point).get().into_future()).await
+            && now.labels.get(OF).is_some_and(|of| of != over.parent.as_str())
+        {
+            eprintln!("fork {id}: the program was started again elsewhere, and the point is its");
+            over.point = None;
+        }
         if let Some(point) = &over.point {
             let labels = [(LABEL, id), (OF, over.parent.as_str()), (ENDED, "yes")];
             let said = self.client.point(point).update().labels(labels).into_future();
@@ -950,7 +1041,7 @@ impl Service {
             let _ = timeout(LONGEST_START, making).await;
         }
         if !well || fork.adopted {
-            self.strays(&id).await;
+            self.strays(&id, &fork.parent).await;
         }
         if let Some(point) = fork.point {
             match self.client.point(&point).remove().await {
@@ -978,18 +1069,23 @@ impl Service {
         });
     }
 
-    /// Removes the machines and disks of a fork that nobody knew of.
-    async fn strays(&self, id: &str) {
+    /// Removes the machines and disks of a fork that nobody knew of, if they are of this machine's program: it may
+    /// have been started again in another one, and have copies there.
+    async fn strays(self: &Arc<Self>, id: &str, parent: &MachineId) {
         let (machines, disks) = (self.client.machines().list(), self.client.disks().list());
-        match machines.label(LABEL, id).await {
+        match machines.label(LABEL, id).label(OF, parent.as_str()).await {
             Ok(machines) => {
+                // All at once, as one on a worker that is lost takes long.
+                let mut going = JoinSet::new();
                 for machine in machines {
-                    self.remove(&machine.id).await;
+                    let service = self.clone();
+                    going.spawn(async move { service.remove(&machine.id).await });
                 }
+                while going.join_next().await.is_some() {}
             }
             Err(error) => eprintln!("fork {id}: cannot look for more of its machines: {error}"),
         }
-        match disks.label(LABEL, id).await {
+        match disks.label(LABEL, id).label(OF, parent.as_str()).await {
             Ok(disks) => {
                 for disk in disks {
                     self.remove_disk(&disk.id).await;
@@ -1076,7 +1172,8 @@ impl Service {
 
     /// Whether there is such a fork of this program after all. Then it is known here from now on.
     async fn look_for(self: &Arc<Self>, id: &str, parent: &MachineId) -> Result<bool, Failure> {
-        let points = self.client.points().list().of(parent).label(LABEL, id).await?;
+        // Not by the machine that it was taken of, as the program may have been started again in this one.
+        let points = self.client.points().list().label(LABEL, id).label(OF, parent.as_str()).await?;
         match points.iter().find(|it| !it.labels.contains_key(ENDED)) {
             Some(point) => self.adopt(id, point, parent).await.map(|()| true),
             None => Ok(false),
@@ -1088,11 +1185,12 @@ impl Service {
         let label = |label: &str| point.labels.get(label).ok_or(format!("its point has no label {label}"));
         let address: IpAddr = label(PROGRAM)?.parse()?;
         let copies: u32 = label(COPIES)?.parse()?;
+        let again = point.labels.get(AGAIN).map_or(Ok(0), |again| again.parse())?;
         // A copy that has no machine was done, or was not made yet. The program can tell: it has all that a copy
         // did before that copy's machine goes.
         let mut found: BTreeMap<_, _> = (1..copies).map(|it| (it, Copy { ended: true, ..Copy::default() })).collect();
         let mut left = Vec::new();
-        for machine in self.client.machines().list().label(LABEL, id).await? {
+        for machine in self.client.machines().list().label(LABEL, id).label(OF, parent.as_str()).await? {
             match Labelled::read(&machine.labels)? {
                 Some(copy) if matches!(machine.phase, Phase::Running | Phase::Paused) => {
                     let stays = if copy.stays { machine.on } else { None };
@@ -1130,6 +1228,7 @@ impl Service {
                 heard: Instant::now(),
                 guard: Some(self.guard(id, parent)),
                 making: Vec::new(),
+                again,
                 adopted: true,
             };
             forks.insert(id.to_owned(), fork);
@@ -1144,6 +1243,202 @@ impl Service {
                 service.remove(&machine).await;
             }
         });
+        Ok(())
+    }
+
+    /// Starts programs again whose workers are lost, from the points of their forks. One service does it for all: the
+    /// first by name of the workers that are there.
+    async fn look_after_others(self: Arc<Self>) {
+        loop {
+            sleep(LOOK).await;
+            if let Err(error) = self.look_for_lost_programs().await {
+                eprintln!("cannot look for lost programs just now: {error}");
+            }
+        }
+    }
+
+    /// The workers that take machines, and those that are lost.
+    async fn there_and_lost(&self) -> Result<(Vec<NodeName>, HashSet<NodeName>), Failure> {
+        let (mut there, mut lost) = (Vec::new(), HashSet::new());
+        for member in self.client.nodes().await?.members {
+            let Member::Worker(it) = member else { continue };
+            if it.health != Health::Alive {
+                lost.insert(it.name);
+            } else if it.membership == Membership::Serving && it.placement == Placement::Included {
+                there.push(it.name);
+            }
+        }
+        Ok((there, lost))
+    }
+
+    async fn look_for_lost_programs(&self) -> Result<(), Failure> {
+        let (there, lost) = self.there_and_lost().await?;
+        if lost.is_empty() || there.iter().min_by_key(|it| it.as_str()) != Some(&self.here) {
+            return Ok(());
+        }
+        let (points, machines) = tokio::try_join!(
+            self.client.points().list().into_future(),
+            self.client.machines().list().into_future(),
+        )?;
+        for point in &points {
+            let (Some(id), Some(of)) = (point.labels.get(LABEL), point.labels.get(OF)) else { continue };
+            let may = point.labels.get(AGAIN).is_some_and(|again| again != "0");
+            if !may || point.labels.contains_key(ENDED) || !matches!(point.state, PointState::Ready) {
+                continue;
+            }
+            let is_lost = |it: &virtax::Machine| it.on.as_ref().is_some_and(|on| lost.contains(on));
+            let Some(program) = machines.iter().find(|it| it.id.as_str() == of) else { continue };
+            // Whoever stopped it wants it to be over.
+            if !is_lost(program) || program.wanted == Phase::Stopped {
+                continue;
+            }
+            // It is waking already, unless that worker is lost too.
+            if machines.iter().any(|it| it.id != program.id && it.labels.get(WOKE_IN) == Some(id) && !is_lost(it)) {
+                continue;
+            }
+            let start = Instant::now();
+            eprintln!("fork {id}: the worker of its program is lost, so the program is started again here");
+            match self.start_again(id, point, program).await {
+                Ok(it) => println!("fork {id}: its program woke in {it} after {} ms", start.elapsed().as_millis()),
+                Err(error) => eprintln!("fork {id}: its program can't be started again here: {error}"),
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes a machine in which the program goes on from the point of its fork. It has the program's name and labels.
+    async fn start_again(
+        &self,
+        id: &str,
+        point: &Point,
+        program: &virtax::Machine,
+    ) -> Result<MachineId, Failure> {
+        self.has_room(1).await?;
+        // These disks stay when the fork is over, as they are the program's from now on.
+        let (boot, devices) = self.disks(&program.name, &[(WOKE_IN, id)], point).await?;
+        let of_devices = devices.iter().filter_map(|it| if let Device::Block(it) = it { Some(&it.disk) } else { None });
+        let disks: Vec<DiskId> = of_devices.chain([&boot]).cloned().collect();
+        let mut asked = self.client.machines().create_from_point(&point.id, &boot).name(&program.name).on(&self.here);
+        for (key, value) in program.labels.iter().filter(|it| it.0 != WOKE_IN) {
+            asked = asked.label(key, value);
+        }
+        asked = asked.label(WOKE_IN, id);
+        for device in devices {
+            asked = match device {
+                Device::Net(net) => asked.net(net),
+                Device::Block(block) => asked.block(block),
+            };
+        }
+        let machine = match asked.await {
+            Ok(machine) => machine.id,
+            Err(error) => {
+                for disk in &disks {
+                    self.remove_disk(disk).await;
+                }
+                return Err(error.into());
+            }
+        };
+        match self.runs(&machine, START).await {
+            Ok(_) => Ok(machine),
+            Err(unable) => {
+                self.remove(&machine).await;
+                Err(unable.why.into())
+            }
+        }
+    }
+
+    /// Whether the caller is a program that woke in a machine of `start_again`, and may go on there.
+    async fn wake(self: &Arc<Self>, id: &str, caller: &MachineId, address: IpAddr) -> Result<Woke, Failure> {
+        if self.client.machine(caller).get().await?.labels.get(WOKE_IN).is_none_or(|it| it != id) {
+            return Ok(Woke::No);
+        }
+        let points = self.client.points().list().label(LABEL, id).await?;
+        let Some(point) = points.into_iter().find(|it| !it.labels.contains_key(ENDED)) else { return Ok(Woke::No) };
+        let of = MachineId::from(point.labels.get(OF).ok_or("its point has no program")?.as_str());
+        if of == *caller {
+            self.adopt(id, &point, caller).await?;
+            return Ok(Woke::Here);
+        }
+        // Asked once more, as that worker may be back by now, and the program with it.
+        let (_, lost) = self.there_and_lost().await?;
+        match self.client.machine(&of).get().await {
+            Ok(before) if before.on.as_ref().is_some_and(|on| lost.contains(on)) => {}
+            Ok(_) => return Ok(Woke::Elsewhere),
+            Err(virtax::Error::Missing(_)) => return Ok(Woke::Elsewhere),
+            Err(error) => return Err(error.into()),
+        }
+        if !self.waking().insert(id.to_owned()) {
+            return Err("the program is being told already".into());
+        }
+        // A task of its own, as an answer may only take so long.
+        let (service, id, caller) = (self.clone(), id.to_owned(), caller.clone());
+        tokio::spawn(async move {
+            if let Err(error) = service.take_on(&id, &point, &of, &caller, address).await {
+                eprintln!("fork {id}: its program can't go on yet: {error}");
+            }
+            service.waking().remove(&id);
+        });
+        Err("the program is being told".into())
+    }
+
+    /// From here on the fork is of the program in this machine, and all of its copies are made anew.
+    async fn take_on(
+        self: &Arc<Self>,
+        id: &str,
+        point: &Point,
+        before: &MachineId,
+        now: &MachineId,
+        address: IpAddr,
+    ) -> Result<(), Failure> {
+        let label = |label: &str| point.labels.get(label).ok_or(format!("its point has no label {label}"));
+        let copies: u32 = label(COPIES)?.parse()?;
+        let again = label(AGAIN)?.parse::<u32>()?.saturating_sub(1);
+        // This decides it. Whatever happens after this, a service that finds the point goes on with this program.
+        let labels = [
+            (LABEL, id.to_owned()),
+            (OF, now.to_string()),
+            (PROGRAM, address.to_string()),
+            (COPIES, copies.to_string()),
+            (AGAIN, again.to_string()),
+        ];
+        self.client.point(&point.id).update().labels(labels).await?;
+        let room = self.programs().entry(now.clone()).or_default().room.clone().try_acquire_owned().ok();
+        let fork = Fork {
+            parent: now.clone(),
+            address,
+            state: State::Forked,
+            point: Some(point.id.clone()),
+            copies: BTreeMap::new(),
+            room,
+            heard: Instant::now(),
+            guard: Some(self.guard(id, now)),
+            making: Vec::new(),
+            again,
+            adopted: true,
+        };
+        self.forks().insert(id.to_owned(), fork);
+        println!("fork {id}: its program goes on in {now}, and may be started again {again} times more");
+
+        // virtax would start the first machine once more when its worker is back, with all that runs in it by itself.
+        let stop = self.client.machine(before).stop().force().into_future();
+        if !matches!(timeout(Duration::from_secs(5), stop).await, Ok(Ok(_))) {
+            eprintln!("fork {id}: {before}, where its program was before, is not known to stop");
+        }
+        let (service, of) = (self.clone(), (id.to_owned(), before.clone()));
+        // Those on the lost worker take long.
+        tokio::spawn(async move { service.strays(&of.0, &of.1).await });
+
+        let (service, point, now) = (self.clone(), point.clone(), now.clone());
+        let making = tokio::spawn({
+            let id = id.to_owned();
+            async move {
+                let made = service.all_copies(&id, copies, point, &now, address.to_string()).await;
+                if let Err(error) = made {
+                    service.fail(&id, &error);
+                }
+            }
+        });
+        self.with(id, |fork| fork.making.push(making));
         Ok(())
     }
 
