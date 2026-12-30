@@ -1,4 +1,6 @@
 # Known OpenMP programs, as they are, on one worker and split over six. Each has 80 s of work for one worker.
+# If it ends with "no 6 of these servers have processors with the same features", run the failed jobs again: they get
+# other servers.
 name: omp-six
 on:
   workflow_dispatch:

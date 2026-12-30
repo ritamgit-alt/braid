@@ -64,14 +64,14 @@ jobs:
       - run: infra/join say
       - uses: actions/upload-artifact@v4
         with:
-          name: said-${{ matrix.number }}
+          name: said-${{ github.run_attempt }}-${{ matrix.number }}
           path: here
       - name: Meet the others
         id: met
         timeout-minutes: 4
         run: |
           for n in $(seq 0 $((STARTED - 1))); do
-              until gh run download ${{ github.run_id }} -n said-$n -D said-$n 2> /dev/null; do sleep 2; done
+              until gh run download ${{ github.run_id }} -n said-${{ github.run_attempt }}-$n -D said-$n 2> /dev/null; do sleep 2; done
           done
           infra/join meet $((NEEDED + 1)) "$GITHUB_OUTPUT"
 
