@@ -134,7 +134,7 @@ python3 examples/conflict.py
   traceback.
 - **A copy that dies is made again**, and the result is the same. See [When things break](docs/details.md#when-things-break).
 - **A Python program survives the loss of its own server during a fork.** It goes on in another machine, from where the
-  fork began. With 40 s of work and its server gone after 8 s, the right answer was there after 77 to 85 s, and
+  fork began. With 40 s of work and its server gone after 8 s, the right answer was there after 72 to 85 s, and
   30 s of those virtax takes to call a server dead.
 - **A number is never put together from two copies' bytes.** Changes are compared by whole elements.
 - **With `sum=True`, what each copy added is added up**, always in the order of the copies' numbers.
