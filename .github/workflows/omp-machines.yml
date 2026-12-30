@@ -2,7 +2,7 @@
 name: omp-machines
 on:
   push:
-    paths: [infra/test-omp, .github/workflows/omp-machines.yml]
+    paths: [infra/test-omp, infra/up, .github/workflows/omp-machines.yml]
 permissions:
   contents: read
 jobs:

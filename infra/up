@@ -18,7 +18,7 @@
 # written to it, so it may be larger than the server's disk. FILLED is how much of it that may become.
 set -euo pipefail
 
-version=${VIRTAX_VERSION:-0.1.18}
+version=${VIRTAX_VERSION:-0.1.26}
 home=${VIRTAX_HOME:-$HOME/virtax}
 releases=https://storage.googleapis.com/virtax-releases
 
