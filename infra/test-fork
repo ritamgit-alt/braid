@@ -47,9 +47,13 @@ done > /tmp/there &
 if [ -z "${FULL:-}" ]; then
     in_it python3 /braid/infra/many-forks.py "$forks" "$copies"
 else
-    # virtax takes back what forks have left, so it is the program's own data that fills the pool.
-    fill() { in_it sh -c "dd if=/dev/urandom of=/filled-$1 bs=1M count=$2 status=none && sync"; }
-    fill 0 7600
+    # virtax takes back what forks have left, so it is the program's own data that fills the pool. The pool has to be
+    # small: once the server's own disk has only 20 GiB left, virtax lets every write wait.
+    fill() {
+        timeout 120 vx machine exec --no-terminal "$machine" -- \
+            sh -c "dd if=/dev/urandom of=/filled-$1 bs=1M count=$2 status=none && sync" || { echo "it can't be filled"; exit 1; }
+    }
+    fill 0 3600
     for more in $(seq 25); do
         in_it python3 /braid/infra/many-forks.py 3 "$copies" > /tmp/full 2>&1 || break
         fill "$more" 100

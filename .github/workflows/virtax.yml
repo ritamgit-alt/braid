@@ -38,7 +38,7 @@ jobs:
         include:
           - { pool: 64GiB }
           # Too small for 100 forks: here Braid has to refuse one in time, and still clean up.
-          - { pool: 10GiB, full: 1 }
+          - { pool: 6GiB, full: 1 }
           # Here things are broken on purpose, after a few forks that go well.
           - { pool: 64GiB, break: 1 }
     runs-on: ubuntu-26.04
