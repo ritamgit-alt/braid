@@ -50,5 +50,7 @@ vx node list
 [ "$(vx machine get "$old" --json | jq -r .wanted)" = stopped ] || fail "the first machine would start again with its server"
 left() { vx point list --json | jq -r '.points[].name'; vx machine list --json | jq -r '.machines[] | select(.on != "worker-0") | .name'; }
 alone() { [ "$(left)" = program ]; }
+from=$(now)
 within 90 alone || { left; fail "this was left behind"; }
+echo "nothing else was left $(($(now) - from)) ms later, but for what is on that server"
 echo "== all of it went as it should"

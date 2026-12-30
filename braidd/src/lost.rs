@@ -1,8 +1,9 @@
 //! What becomes of a fork when workers are lost, tested with a cluster in memory: it answers virtax's own API as far
 //! as the service uses it. Every test has a cluster of its own, which the server knows by the API key.
 //!
-//! A machine on a lost worker keeps its phase, can't be removed, and stops only once that worker is back, as virtax
-//! says of a worker that fails. The real thing is tested by `infra/test-gone`.
+//! A machine on a lost worker keeps its phase and stops only once that worker is back, as virtax says of a worker that
+//! fails. It can be removed, but the worker has not let go of its disks before it is back, as seen with 0.1.27. The
+//! real thing is tested by `infra/test-gone`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -34,6 +35,8 @@ struct State {
     machines: BTreeMap<String, Placed>,
     addresses: HashMap<String, IpAddr>,
     disks: BTreeMap<String, model::Disk>,
+    /// The lost workers that have not let go of disks.
+    held: HashMap<String, String>,
     points: BTreeMap<String, model::Point>,
     events: broadcast::Sender<cluster::Event>,
     at: u64,
@@ -99,6 +102,7 @@ impl State {
     /// Each living worker brings its machines to where they are wanted.
     fn settle(&mut self) {
         let mut changed = Vec::new();
+        self.held.retain(|_, on| !self.workers[on]);
         for (id, it) in &mut self.machines {
             let Some(on) = it.on.clone().filter(|on| self.workers[on]) else { continue };
             if it.phase == it.wanted {
@@ -232,14 +236,18 @@ impl machine::machine_server::Machine for Fake {
         let id = request.into_inner().machine;
         let mut state = locked(&shared);
         let it = state.machine(&id)?;
-        if it.phase() != Phase::Stopped || !state.is_alive(it.on.as_ref()) {
+        let lost = it.on.clone().filter(|on| !state.workers[on]);
+        if it.wanted() != Phase::Stopped || (it.phase() != Phase::Stopped && lost.is_none()) {
             return Err(Status::failed_precondition("the machine is not stopped"));
         }
         let left = it.shape.iter().flat_map(|it| &it.devices).filter_map(|it| match &it.kind {
             Some(model::device::Kind::Block(it)) => Some(it.disk.clone()),
             _ => None,
         });
-        let left = left.collect();
+        let left: Vec<_> = left.collect();
+        for (disk, on) in left.iter().zip(lost.iter().cycle()) {
+            state.held.insert(disk.clone(), on.clone());
+        }
         state.machines.remove(&id);
         state.at += 1;
         let gone = What::MachineRemoved(cluster::MachineRemoved { machine: id.clone() });
@@ -397,7 +405,11 @@ impl disk::disk_server::Disk for Fake {
     async fn remove(&self, request: Request<disk::RemoveRequest>) -> Answer<disk::RemoveAnswer> {
         let shared = of(&request)?;
         let id = request.into_inner().disk;
-        let removed = locked(&shared).disks.remove(&id).map(|it| it.id);
+        let mut state = locked(&shared);
+        if state.held.contains_key(&id) {
+            return Err(Status::failed_precondition("another worker has not let the disk go yet"));
+        }
+        let removed = state.disks.remove(&id).map(|it| it.id);
         removed.map(|removed| Response::new(disk::RemoveAnswer { removed })).ok_or(Status::not_found("no such disk"))
     }
 }
@@ -435,6 +447,7 @@ impl World {
             machines: BTreeMap::new(),
             addresses: HashMap::new(),
             disks: BTreeMap::new(),
+            held: HashMap::new(),
             points: BTreeMap::new(),
             events: broadcast::channel(4096).0,
             at: 0,
@@ -450,7 +463,8 @@ impl World {
             ..Default::default()
         };
         let net = model::Device { kind: Some(model::device::Kind::Net(net)) };
-        let devices = vec![block("boot", state.disk(HashMap::new(), false)), net, block("data", state.disk(HashMap::new(), false))];
+        let (boot, data) = (state.disk(HashMap::new(), false), state.disk(HashMap::new(), false));
+        let devices = vec![block("boot", boot), net, block("data", data)];
         let program = Placed {
             id: format!("mch_{}", next()),
             name: "program".into(),
@@ -737,4 +751,49 @@ fn a_service_that_crashes_right_after_the_program_was_told_goes_on() {
         assert_eq!(world.ask(&new, &format!("again {ID} {number} 1")), "ok");
     }
     world.copies_run(&new, 3);
+}
+
+#[test]
+fn copies_that_stayed_for_the_next_fork_go_when_the_program_is_lost() {
+    const BEFORE: &str = "ffffffffffffffffffffffffffffffff";
+    let (mut world, program) = World::new(&["a", "b", "c"], "a");
+    assert_eq!(world.ask(&program, &format!("fork {BEFORE} 6 2")), "ok");
+    world.copies_run(&program, 5);
+    // The service has to know that they run, too.
+    sleep(Duration::from_millis(500));
+    assert_eq!(world.ask(&program, &format!("end {BEFORE} well")), "ok");
+    world.until("one copy stays on each other worker", 10, |state| {
+        let copies = || state.machines.values().filter(|it| it.labels.contains_key(NUMBER));
+        (copies().count() == 2 && copies().all(|it| it.phase() == Phase::Paused)).then_some(())
+    });
+    world.fork(&program, 3, 2);
+    world.lose("a");
+    let new = world.woken(&[]);
+    assert_eq!(world.told(&new), world.itself(&new));
+    world.copies_run(&new, 2);
+    assert_eq!(world.ask(&new, &format!("end {ID}")), "ok");
+    // What only the lost service knew of goes while it is lost.
+    world.until("the new program is alone, but for the first", 20, |state| {
+        let left: HashSet<_> = state.machines.keys().collect();
+        (left == HashSet::from([&program, &new]) && state.points.is_empty()).then_some(())
+    });
+}
+
+#[test]
+fn the_disks_of_a_lost_copy_go_when_its_worker_is_back() {
+    let (world, program) = World::new(&["a", "b", "c"], "a");
+    world.fork(&program, 3, 2);
+    let (number, copy) = world.until("a copy is on c", 5, |state| {
+        let there = state.machines.values().find(|it| it.on.as_deref() == Some("c"))?;
+        Some((there.labels[NUMBER].clone(), there.id.clone()))
+    });
+    world.health("c", false);
+    assert_eq!(world.ask(&program, &format!("again {ID} {number} 1")), "ok");
+    world.until("the lost copy's machine is gone", 20, |state| (!state.machines.contains_key(&copy)).then_some(()));
+    world.copies_run(&program, 2);
+    assert_eq!(world.ask(&program, &format!("end {ID}")), "ok");
+    sleep(Duration::from_secs(2));
+    assert!(!locked(&world.shared).held.is_empty());
+    world.health("c", true);
+    world.only(&[&program], 30);
 }

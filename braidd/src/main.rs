@@ -61,7 +61,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use tokio::time::{sleep, timeout};
 use virtax::{
-    Block, Client, Device, DiskId, Health, MachineId, Member, Membership, Net, NodeName, Phase, Placement, Point,
+    Block, Client, Device, DiskId, Health, ListDisks, ListMachines, MachineId, Member, Membership, Net, NodeName, Phase, Placement, Point,
     PointId, PointState, RemoveDisks,
 };
 use workers::{Place, Workers};
@@ -92,6 +92,10 @@ const SLOW: Duration = Duration::from_secs(20);
 const START: Duration = Duration::from_secs(60);
 /// The same while there is another worker to turn to.
 const START_ELSEWHERE: Duration = Duration::from_secs(20);
+/// How long to wait for a machine to stop before it is removed. One on a lost worker does not.
+const STOP: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
+/// How long to go on trying to remove a disk. A lost worker lets go of it only when it is back.
+const LET_GO: Duration = Duration::from_secs(60 * 60);
 /// How long it may take with news.
 const LONGEST_START: Duration = Duration::from_secs(10 * 60);
 /// What virtax says when a worker can never run a machine, mostly because its processor lacks something that
@@ -1076,8 +1080,31 @@ impl Service {
     /// Removes the machines and disks of a fork that nobody knew of, if they are of this machine's program: it may
     /// have been started again in another one, and have copies there.
     async fn strays(self: &Arc<Self>, id: &str, parent: &MachineId) {
+        let machines = self.client.machines().list().label(LABEL, id).label(OF, parent.as_str());
+        let disks = self.client.disks().list().label(LABEL, id).label(OF, parent.as_str());
+        self.all_of(id, machines, disks).await;
+    }
+
+    /// Removes everything of a program that goes on in another machine: also the copies of earlier forks that stayed,
+    /// which only the service on the lost worker knew.
+    async fn left_by(self: &Arc<Self>, id: &str, before: &MachineId) {
         let (machines, disks) = (self.client.machines().list(), self.client.disks().list());
-        match machines.label(LABEL, id).label(OF, parent.as_str()).await {
+        self.all_of(id, machines.label(OF, before.as_str()), disks.label(OF, before.as_str())).await;
+        match self.client.points().list().label(OF, before.as_str()).await {
+            Ok(points) => {
+                for point in points {
+                    match self.client.point(&point.id).remove().await {
+                        Ok(_) | Err(virtax::Error::Missing(_)) => {}
+                        Err(error) => eprintln!("the point {} stays: {error}", point.id),
+                    }
+                }
+            }
+            Err(error) => eprintln!("fork {id}: cannot look for earlier points of its program: {error}"),
+        }
+    }
+
+    async fn all_of(self: &Arc<Self>, id: &str, machines: ListMachines, disks: ListDisks) {
+        match machines.await {
             Ok(machines) => {
                 // All at once, as one on a worker that is lost takes long.
                 let mut going = JoinSet::new();
@@ -1089,7 +1116,7 @@ impl Service {
             }
             Err(error) => eprintln!("fork {id}: cannot look for more of its machines: {error}"),
         }
-        match disks.label(LABEL, id).label(OF, parent.as_str()).await {
+        match disks.await {
             Ok(disks) => {
                 for disk in disks {
                     self.remove_disk(&disk.id).await;
@@ -1099,11 +1126,25 @@ impl Service {
         }
     }
 
+    /// Removes a disk, or goes on trying: one that was on a lost worker can be removed only once that is back.
     async fn remove_disk(&self, disk: &DiskId) {
         match self.client.disk(disk).remove().await {
-            Ok(_) | Err(virtax::Error::Missing(_)) => {}
-            Err(error) => eprintln!("the disk {disk} stays: {error}"),
+            Ok(_) | Err(virtax::Error::Missing(_)) => return,
+            Err(error) => eprintln!("the disk {disk} stays for now: {error}"),
         }
+        let (client, disk) = (self.client.clone(), disk.clone());
+        tokio::spawn(async move {
+            let (start, mut pause) = (Instant::now(), Duration::from_secs(1));
+            loop {
+                sleep(pause).await;
+                pause = (2 * pause).min(Duration::from_secs(20));
+                match client.disk(&disk).remove().await {
+                    Ok(_) | Err(virtax::Error::Missing(_)) => return,
+                    Err(error) if start.elapsed() > LET_GO => return eprintln!("the disk {disk} stays: {error}"),
+                    Err(_) => {}
+                }
+            }
+        });
     }
 
     /// Goes on where a service before this one stopped: takes up the forks of the programs on this worker, and
@@ -1338,8 +1379,7 @@ impl Service {
         self.has_room(1).await?;
         // These disks stay when the fork is over, as they are the program's from now on.
         let (boot, devices) = self.disks(&program.name, &[(WOKE_IN, id)], point).await?;
-        let of_devices = devices.iter().filter_map(|it| if let Device::Block(it) = it { Some(&it.disk) } else { None });
-        let disks: Vec<DiskId> = of_devices.chain([&boot]).cloned().collect();
+        let disks: Vec<DiskId> = devices.iter().filter_map(disk_of).chain([&boot]).cloned().collect();
         let mut asked = self.client.machines().create_from_point(&point.id, &boot).name(&program.name).on(on);
         for (key, value) in program.labels.iter().filter(|it| it.0 != WOKE_IN) {
             asked = asked.label(key, value);
@@ -1449,7 +1489,7 @@ impl Service {
         let (service, id_too, before, new) = (self.clone(), id.to_owned(), before.clone(), now.clone());
         // What is on the lost worker takes long.
         tokio::spawn(async move {
-            service.strays(&id_too, &before).await;
+            service.left_by(&id_too, &before).await;
             // The program may have been started again before, on a worker that was lost as well.
             match service.client.machines().list().label(WOKE_IN, &id_too).await {
                 Ok(earlier) => {
@@ -1486,17 +1526,33 @@ impl Service {
     /// Ends a copy's machine and removes it with its disks.
     async fn remove(&self, machine: &MachineId) {
         let mut why = String::new();
+        // Asked before, as the machine can go while its disks can't yet, and nobody knows them then.
+        let disks: Vec<DiskId> = match self.client.machine(machine).get().await {
+            Ok(it) => it.shape.devices.into_iter().filter_map(|it| disk_of(&it).cloned()).collect(),
+            Err(virtax::Error::Missing(_)) => return,
+            Err(_) => Vec::new(),
+        };
         for turn in 0..20 {
             let handle = self.client.machine(machine);
-            let _ = timeout(START, handle.stop().force().wait().into_future()).await;
+            let _ = timeout(STOP, handle.stop().force().wait().into_future()).await;
             match handle.remove().disks(RemoveDisks::All).await {
-                Ok(_) | Err(virtax::Error::Missing(_)) => return,
+                Ok(_) => return,
+                Err(virtax::Error::Missing(_)) => {
+                    for disk in &disks {
+                        self.remove_disk(disk).await;
+                    }
+                    return;
+                }
                 Err(error) => why = error.to_string(),
             }
             sleep(Duration::from_millis(50 * (turn + 1))).await;
         }
         eprintln!("the machine {machine} stays: {why}");
     }
+}
+
+fn disk_of(device: &Device) -> Option<&DiskId> {
+    if let Device::Block(it) = device { Some(&it.disk) } else { None }
 }
 
 fn name(id: &str, (number, life): (u32, u32)) -> String {
