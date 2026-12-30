@@ -5,7 +5,7 @@ name: omp-six
 on:
   workflow_dispatch:
   push:
-    paths: [infra/pool, infra/join, .github/workflows/omp-six.yml]
+    paths: [infra/pool, infra/join, infra/test-omp-speed, omp/time, .github/workflows/omp-six.yml]
 permissions:
   contents: read
   actions: read
