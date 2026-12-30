@@ -4,7 +4,7 @@ double parts[8];
 
 static double much(int from) {
     double sum = 0;
-    for (int i = 0; i < 100; i++) sum += work(from + i);
+    for (int i = 0; i < 300; i++) sum += work(from + i);
     return sum;
 }
 
