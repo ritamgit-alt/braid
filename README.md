@@ -6,6 +6,8 @@
 
 *A recorded run, shown 3 times as fast as it was. Each colour is one machine.*
 
+**[Watch the film](https://youtu.be/VxwzOWMZ_QA)** (2:48, with sound). At [1:28](https://youtu.be/VxwzOWMZ_QA?t=88) the program's own server is lost, and the program goes on.
+
 virtax can fork a running machine. Braid brings the copies back together, in two ways:
 
 **In Python, a fork is one line.** Every copy already has all of the program's memory, because it is the program. There
