@@ -3,7 +3,7 @@ name: omp-six
 on:
   workflow_dispatch:
   push:
-    paths: [.github/workflows/omp-six.yml]
+    paths: [infra/pool, .github/workflows/omp-six.yml]
 permissions:
   contents: read
   actions: read

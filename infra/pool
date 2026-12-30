@@ -2,7 +2,9 @@
 # Serves a file of this server as the storage that virtax's workers share, over NVMe and TCP at the
 # address AT. For tests: the file takes only what is written to it, and nothing guards who connects.
 set -euo pipefail
-file=${1:-/var/lib/braid-pool.img} size=${POOL:-256GiB}
+# virtax hands it out in pieces of 64 GiB, at least one to each of the WORKERS, and refuses a pool with too few.
+read -ra workers <<< "${WORKERS:-}"
+file=${1:-/var/lib/braid-pool.img} size=${POOL:-$((64 * (${#workers[@]} + 2)))GiB}
 at=/sys/kernel/config/nvmet name=nqn.2026-12.dev.braid:pool
 sudo modprobe nvmet-tcp
 mountpoint -q /sys/kernel/config || sudo mount -t configfs none /sys/kernel/config
