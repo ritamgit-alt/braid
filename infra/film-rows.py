@@ -3,7 +3,8 @@
     python3 film-rows.py ROWS PICTURE [what render.py takes...]
 
 ROWS gets a line for each row: its number, the name of the machine, and the time of day in seconds. The last line is
-when the program was done. PICTURE is the picture as a PNG file.
+when the program was done. PICTURE is the picture as a PNG file. Each machine also adds its rows to /tmp/live at once,
+as a server that is lost takes along what was not merged yet.
 """
 
 import os
@@ -26,6 +27,8 @@ def drawn(row, *more):
     # Without virtax the copies are processes of one computer.
     name = socket.gethostname() if os.environ.get("BRAID_COPIES") == "machines" else f"process-{os.getpid()}"
     when[row] = time.time()
+    with open("/tmp/live", "a") as live:
+        print(row, name, f"{when[row]:.3f}", file=live)
     who[row, : len(name)] = list(name.encode())
     return made
 
@@ -33,6 +36,7 @@ def drawn(row, *more):
 render.draw = drawn
 rows, picture, *sys.argv[1:] = sys.argv[1:]
 sys.argv += ["--out", picture]
+open("/tmp/live", "w").close()
 render.main()
 with open(rows, "w") as file:
     for row in when.nonzero()[0]:

@@ -11,6 +11,7 @@ on:
       omp: { type: boolean, default: false }
       # Record what the video shows.
       film: { type: boolean, default: false }
+      takes: { type: number, default: 2 }
       # Take the program's own server away.
       gone: { type: boolean, default: false }
       workers: { type: number, default: 3 }
@@ -110,7 +111,7 @@ jobs:
               ${{ inputs.workers > 3 && 'WORK=80 PROGRAMS="smallpt RSBench XSBench"' || '' }} infra/test-omp-speed
           elif ${{ inputs.film }}; then
               mkdir built && tar -xzf linux/omp.tar.gz -C built programs && tar -xzf linux/omp.tar.gz omp
-              infra/film film
+              TAKES=${{ inputs.takes }} infra/film film
           else
               FORKS=30 infra/test-fork
           fi

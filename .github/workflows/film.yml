@@ -11,3 +11,5 @@ jobs:
     uses: ./.github/workflows/cluster.yml
     with:
       film: true
+      # The film's other shots are from 30 December. Now it is only about the lost server.
+      takes: 0

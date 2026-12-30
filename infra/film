@@ -1,6 +1,6 @@
 #!/bin/bash
 # Records what the video shows, TAKES times, in the directory given: see infra/film.py. The programs come from
-# omp/get-programs, in BUILT.
+# omp/get-programs, in BUILT. Last, the program's own server is lost, so the cluster is of no use afterwards.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 to=$1 built=${BUILT:-built}
@@ -9,7 +9,7 @@ id() { jq -r .id; }
 net=$(vx network create --name film --json | id)
 boot=$(vx disk from-image docker.io/library/python:3.12-slim --name film-boot --json | id)
 vx disk wait "$boot"
-machine=$(vx machine create "$boot" --name program --cpus 2 --memory 1G --net "eth0=$net" --wait --json \
+machine=$(vx machine create "$boot" --name program --on worker-0 --cpus 2 --memory 1G --net "eth0=$net" --wait --json \
     -- sleep infinity | id)
 in_it() { vx machine exec --no-terminal "$machine" "$@"; }
 trap 'echo "== the service said"; infra/on-workers sudo tail -n 60 /var/lib/virtax/services/host/braid/log' ERR
@@ -19,7 +19,7 @@ tar -cz python examples infra omp/braid omp/target/release/libbraid_omp.so \
 in_it -- pip install --quiet --root-user-action=ignore numpy
 in_it -- sh -c 'apt-get -qq update && apt-get -qq install -y libgomp1 > /dev/null'
 vx node list
-for take in $(seq "${TAKES:-2}"); do
+for take in $(seq 1 "${TAKES:-2}"); do
     echo "== take $take"
     python3 infra/film.py "$to/take-$take" "$machine"
     for shot in conflict alone six lost threads braid; do
@@ -28,3 +28,6 @@ for take in $(seq "${TAKES:-2}"); do
             "$to/take-$take/$shot.jsonl" | tail -n 14
     done
 done
+echo "== the program's server is lost"
+python3 infra/film.py "$to/gone" "$machine" gone || { tail -n 5 "$to"/gone/gone.jsonl | cut -c1-600; exit 1; }
+jq -r 'select(.[1] != "machines") | "\(.[0])  \(.[1])  \(.[2] | tostring | .[-300:])"' "$to/gone/gone.jsonl"
