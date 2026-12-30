@@ -27,6 +27,8 @@ PORT = 7077
 PATIENCE = 60
 #: How long the service may be away when a fork is asked for. Later it is missed for PATIENCE seconds.
 AT_FIRST = 10
+#: In a copy's machine: what the copy prints. It is there for as long as the machine is.
+PRINTED = "/tmp/braid-copy.log"
 
 
 class NoAnswer(Error):
@@ -41,6 +43,33 @@ def _address():
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as it:
         it.connect((SERVICE, PORT))
         return it.getsockname()[0]
+
+
+def _on_its_own():
+    """Takes a copy out of the group of processes that the program was started in.
+
+    Who started the program with `vx machine exec` is connected to the first machine only. In a copy virtax's init
+    finds nobody at the other end, and ends that group: at the first thing it prints, and since 0.1.26 after ten
+    seconds at the latest.
+    """
+    # Python warns of threads that a child does not have. Here nothing waits for them.
+    warnings.simplefilter("ignore", DeprecationWarning)
+    try:
+        os.setsid()
+    except PermissionError:
+        # It leads the group and can't leave it. Its child can, and has all that it has.
+        child = os.fork()
+        if child:
+            os._exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) & 255)
+        os.setsid()
+    # Nobody reads what it prints either, and then it can't be written.
+    try:
+        file = os.open(PRINTED, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        file = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(file, 1)
+    os.dup2(file, 2)
+    os.close(file)
 
 
 class Machines:
@@ -95,12 +124,26 @@ class Machines:
         self._forked = True
         before = _address()
         try:
-            return self._fork(copies)
-        except BaseException:
+            number = self._fork(copies)
+            if number:
+                _on_its_own()
+            return number
+        except BaseException as error:
             # A copy that can't find out which one it is may not go on as if it were the program.
             if _address() != before:
-                os._exit(1)
+                self._give_up(error)
             raise
+
+    def _give_up(self, error):
+        """Ends a copy that is of no use. It says so, as its machine would go on, and nobody would know."""
+        try:
+            _on_its_own()
+            print(f"a copy can't find out which one it is, and ends: {error}", file=sys.stderr, flush=True)
+            self.leave(False)
+        except (Error, OSError):
+            pass  # The program finds out by itself, but only after a while.
+        finally:
+            os._exit(1)
 
     def _be_the_only_one(self):
         """Takes a name that one program in this machine can have, and that is free again however it ends.

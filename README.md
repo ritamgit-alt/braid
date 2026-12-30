@@ -147,7 +147,6 @@ every page, so there that part is not tested. [omp/README.md](omp/README.md#test
 - What a copy does outside of memory, like sending a mail, can happen twice if that copy is lost and made again.
 - **If the program's own machine is lost, its work is lost too.** Only copies are made again.
 - A copy can't fork again. At most 64 copies, or as many as whoever runs the cluster allows.
-- Every fork leaves about 64 MiB in virtax's pool until the program's disk is removed.
 - The workers need processors with the same features.
 
 [All of them, with the figures](docs/details.md#limits).

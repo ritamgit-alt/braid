@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""Keeps each processor of a virtax machine on one processor of this server, for as long as it runs.
+
+On Amazon's virtual servers with Intel processors a machine stops by itself after some seconds or minutes when the
+thread that is its processor moves to another one: "entry failed on cpu 0: 0x7". That is so with QEMU and Firecracker
+too, and https://github.com/boxd-sh/virtax/issues/3000 found that this helps. GitHub has such servers among others.
+infra/up starts it where it is needed.
+"""
+
+import os
+import time
+from collections import Counter
+
+on = {}  # thread: processor
+others = {}  # process that is not virtax's: when it was seen first
+
+
+def name(of):
+    with open(f"/proc/{of}/comm") as file:
+        return file.read()
+
+
+while True:
+    now, there = time.monotonic(), set()
+    for process in filter(str.isdigit, os.listdir("/proc")):
+        # A process that is started has the name of the one that starts it at first.
+        if now - others.get(process, now) > 2:
+            there.add(process)
+            continue
+        try:
+            if not name(process).startswith("virtax"):
+                there.add(process)
+                others.setdefault(process, now)
+                continue
+            for thread in os.listdir(f"/proc/{process}/task"):
+                if thread in on or name(f"{process}/task/{thread}").startswith("virtax-cpu-"):
+                    there.add(thread)
+                    if thread not in on:
+                        taken = Counter(on.values())
+                        on[thread] = min(os.sched_getaffinity(0), key=lambda it: taken[it])
+                        os.sched_setaffinity(int(thread), {on[thread]})
+        except OSError:
+            pass  # It has ended.
+    on = {thread: at for thread, at in on.items() if thread in there}
+    others = {process: at for process, at in others.items() if process in there}
+    time.sleep(0.05)

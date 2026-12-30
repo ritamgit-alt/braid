@@ -32,6 +32,10 @@ _SILENT = 5, 3, 5
 _CLOSED = 2
 #: How often the program says that it is still there, in seconds.
 _WORD = 60
+#: A copy that has not said who it is after this long never will.
+_LATE = 120
+#: For how long a copy tries to say it.
+_FIRST = 30
 
 
 class Alone(Error):
@@ -48,6 +52,8 @@ class Shares:
         self._links, self._gone = {}, frozenset()
         self._next, self._lock = {}, threading.Lock()
         self._lives, self._took, self._back = {}, {}, {}
+        #: Since when a copy is waited for that has not said who it is.
+        self._since = {}
         self._listener = socket.create_server((listen, 0), backlog=copies)
         self.port = self._listener.getsockname()[1]
         self._stop, self._stopped = socket.socketpair()
@@ -78,11 +84,13 @@ class Shares:
         """From now on this copy is the one in that life. What it had before is handed out once more."""
         with self._lock:
             self._lives[number] = life
+            self._since[number] = time.monotonic()
             for loop, start, stop in self._took.pop(number, []):
                 self._back.setdefault(loop, []).append((start, stop))
 
     def serve(self):
         """From now on the copies can ask, and `here` is called now and then. For the program only."""
+        self._since = dict.fromkeys(range(1, self._copies), time.monotonic())
         self._thread = threading.Thread(target=self._serve, name="braid-shares", daemon=True)
         self._thread.start()
 
@@ -99,6 +107,7 @@ class Shares:
                 while True:
                     if time.monotonic() >= word:
                         self._here()
+                        self._look_for_late_ones()
                         word = time.monotonic() + _WORD
                     for key, _ in ready.select(max(0, word - time.monotonic())):
                         it = key.fileobj
@@ -119,6 +128,11 @@ class Shares:
                 for key in list(ready.get_map().values()):
                     key.fileobj.close()
 
+    def _look_for_late_ones(self):
+        with self._lock:
+            late = {number for number, since in self._since.items() if time.monotonic() - since > _LATE}
+            self._gone |= {(number, self._lives.get(number, 0)) for number in late}
+
     def _answer(self, asks):
         try:
             asked = _read(asks, _ASK.size)
@@ -127,6 +141,9 @@ class Shares:
                 return False
             if loop == _HELLO:
                 self._links[asks] = n, least
+                with self._lock:
+                    if least == self._lives.get(n, 0):
+                        self._since.pop(n, None)
                 return True
             if asks not in self._links:
                 return False
@@ -161,10 +178,14 @@ class Asks:
     def __init__(self, host, port, token, patience, number, life=0):
         self._to, self._token, self._patience, self._link = (host, port), token, patience, None
         self._number, self._life = number, life
-        try:
-            self._reach()
-        except OSError:
-            pass  # It is tried again when there is something to ask.
+        until = time.monotonic() + _FIRST
+        while self._link is None and time.monotonic() < until:
+            try:
+                self._reach()
+            except ConnectionRefusedError:
+                break  # It is tried again when there is something to ask.
+            except OSError:
+                time.sleep(0.05)
 
     def _reach(self):
         link = socket.create_connection(self._to, timeout=5)

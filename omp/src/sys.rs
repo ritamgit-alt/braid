@@ -123,6 +123,7 @@ extern "C" {
     pub fn pthread_attr_destroy(attr: *mut Room) -> c_int;
     pub fn poll(files: *mut Poll, count: c_ulong, milliseconds: c_int) -> c_int;
     pub fn fork() -> c_int;
+    pub fn setsid() -> c_int;
     pub fn waitpid(process: c_int, status: *mut c_int, options: c_int) -> c_int;
     pub fn kill(process: c_int, signal: c_int) -> c_int;
     pub fn _exit(code: c_int) -> !;

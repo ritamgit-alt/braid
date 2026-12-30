@@ -20,13 +20,20 @@ made = braid.zeros(rows, "i8", name="made")
 made[:] = -1
 # How often each row was done. Work that counts twice would show here.
 done = braid.zeros(rows, "i4", sum=True, name="done")
-# It is the same number in every copy.
-with open("/tmp/pid", "w") as file:
-    file.write(str(os.getpid()))
+
+
+def says_its_number():
+    with open("/tmp/pid", "w") as file:
+        file.write(str(os.getpid()))
+
+
+says_its_number()
 start = time.monotonic()
 print("asks", flush=True)
 try:
     with fork as me:
+        # A copy can have another number than the program.
+        says_its_number()
         if me.number == 0:
             print("works", flush=True)
         for row in me.each(rows):

@@ -3,7 +3,7 @@
 //! The first is `python/braid/machines.py` once more. What there is to know about being frozen in the middle of a
 //! question is written there.
 
-use crate::sys::{_exit, fork, kill, waitpid, NOHANG, SIGKILL};
+use crate::sys::{_exit, fork, kill, setsid, waitpid, NOHANG, SIGKILL};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
@@ -169,6 +169,24 @@ fn ask(service: SocketAddr, line: &str, long: Duration) -> Result<String, Not> {
     }
 }
 
+/// Takes a copy out of the group of processes that the program was started in.
+///
+/// Who started the program with `vx machine exec` is connected to the first machine only. In a copy virtax's init
+/// finds nobody at the other end, and ends that group: since 0.1.26 after ten seconds at the latest.
+unsafe fn on_its_own() {
+    if setsid() >= 0 {
+        return;
+    }
+    // It leads the group and can't leave it. Its child can, and has all that it has, as with BRAID_COPIES=processes.
+    let child = fork();
+    if child > 0 {
+        let mut status = 0;
+        while waitpid(child, &mut status, 0) < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {}
+        _exit(if status & 127 == 0 { status >> 8 & 255 } else { 1 });
+    }
+    setsid();
+}
+
 impl Machines {
     fn new() -> Result<Machines, String> {
         let host = std::env::var("BRAID_SERVICE").unwrap_or_else(|_| "169.254.70.77".into());
@@ -216,9 +234,15 @@ impl Machines {
         self.be_the_only_one()?;
         self.forked = true;
         let before = self.address();
-        self.wait_for_it(copies).map_err(|why| {
+        let who = self.wait_for_it(copies);
+        if who.as_ref().map_or_else(|_| self.address() != before, |who| who.number > 0) {
+            unsafe { on_its_own() };
+        }
+        who.map_err(|why| {
             // A copy that can't find out which one it is may not go on as if it were the program.
             if self.address() != before {
+                // It says that it ends, as its machine would go on, and nobody would know.
+                let _ = self.insist("lost", "", PATIENCE);
                 unsafe { _exit(1) };
             }
             why

@@ -15,6 +15,8 @@ crash() { infra/on-workers sudo pkill -9 -x braidd; }
 stop() { vx machine stop "$1" --force --wait > /dev/null; }
 went_on() { [ "$(said 'goes on after the service was started again, with 3 of 3 copies')" -ge 1 ] || fail "it did not go on with the fork"; }
 
+# virtax's init ends what `vx machine exec` started in a copy, after ten seconds. Braid's copies have to outlive that.
+case_of "nothing is broken for 20 s" '^right after [0-9.]+ s$' 30 20 works true
 case_of "the service crashes while the copies work" '^right' 25 5 works crash
 title="it goes on with that fork" try went_on
 case_of "a copy's program is killed" '^right .* s, 2 made again$' 12 6 works eval 'sleep 1; kill_program $(copy 2)'

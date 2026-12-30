@@ -12,10 +12,9 @@ What it can't do, what happens when things break, and how the speed was measured
 - A copy can't fork again. At most 64 copies, or fewer: whoever runs the cluster sets how many machines a program
   may add, by the label `braid-most` on its machine or by `BRAID_MOST` for all the others.
 - Arrays are not freed before the program ends. A page that was written takes its memory twice.
-- **On virtax, every fork leaves about 64 MiB in the pool until the program's own disk is removed.** A
-  fork freezes a layer of that disk. virtax keeps the layer, doesn't merge it with others, and hands
-  out room in pieces of that size. After 100 forks there were 100 layers more, whether the program had
-  written to its disk or not. Braid refuses a fork that the pool may have no room for, and says so.
+- **A fork needs room in virtax's pool,** up to 128 MiB for each machine while it lasts. Braid refuses a fork that
+  the pool may have no room for, and says so. Before virtax 0.1.21 every fork also left 64 MiB there until the
+  program's own disk was removed. With 0.1.26 that is gone: 100 forks in a row never filled a pool of 10 GiB.
 - **A program that forks without a break waits longer now and then.** Each fork also freezes the
   program's memory, and virtax can merge those layers only while no copy uses them. At 64 layers it has
   to. On the small test servers the 64th fork took 4 to 5 seconds, and most took about 1.
@@ -28,6 +27,12 @@ What it can't do, what happens when things break, and how the speed was measured
   is not enough: a cloud can hide features on one server and show them on the next. Copies that a worker refuses
   go to another one, and the program's next forks leave that worker out. With two AMD workers and an Intel one,
   1 to 4 copies were refused in a program's first fork, and none in the three after it.
+- **On Amazon's virtual servers with Intel processors machines stop by themselves,** some within seconds. It is so
+  with QEMU and Firecracker too, and [virtax's issue 3000](https://github.com/boxd-sh/virtax/issues/3000) has the
+  details. GitHub has such servers among others. `infra/up` knows them, and keeps each processor of a machine on one
+  of the server's, which that report found to help.
+- **What a copy prints is not shown.** In Python it goes to `/tmp/braid-copy.log` in the copy's machine, and is there
+  for as long as the machine is. What an OpenMP program prints in a copy comes home with the rest.
 - **What a copy does outside of Braid's arrays can happen twice**, like sending a mail, if that copy is lost and
   made again. With `again=0` it can't.
 - **A program learns that a copy is lost between two turns of `me.each`, or else once its own part is done.**

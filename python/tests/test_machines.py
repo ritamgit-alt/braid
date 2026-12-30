@@ -5,8 +5,10 @@ after that tells each machine who it is. What a copy had under way when it was f
 """
 
 import os
+import signal
 import socket
 import socketserver
+import tempfile
 import threading
 import time
 import unittest
@@ -25,7 +27,7 @@ class Service(socketserver.ThreadingTCPServer):
 
     def __init__(self):
         super().__init__(("127.0.0.1", 0), None)
-        self.id, self.frozen, self.said = None, False, []
+        self.id, self.frozen, self.said, self.refuses = None, False, [], None
         threading.Thread(target=self.serve_forever, args=(0.01,), daemon=True).start()
 
     def finish_request(self, request, _):
@@ -38,7 +40,7 @@ class Service(socketserver.ThreadingTCPServer):
                 answer = "no this ID is taken"
             else:
                 self.id, answer = id, "ok"
-        elif id == self.id:
+        elif id == self.id and what != self.refuses:
             answer = f"you {machine} 10.0.0.1 0" if self.frozen else "wait"
         request.sendall(f"{answer}\n".encode())
 
@@ -49,6 +51,8 @@ class Frozen(Machines):
     def __init__(self, service, after):
         super().__init__()
         self.service, self.after, self.machine = service, after, 0
+        #: Whether the program is the first of its group, as when nothing else was started with it.
+        self.leads = self.group = None
         self.pipe = os.pipe()
 
     def _step(self):
@@ -61,6 +65,9 @@ class Frozen(Machines):
             if os.fork() == 0:
                 self.machine = number
                 self.after = -1
+                if self.leads:
+                    os.setsid()
+                self.group = os.getpgrp()
                 raise TimeoutError("this machine has another address now")
         self.service.frozen = True
 
@@ -84,6 +91,12 @@ def what_was_asked(line):
 
 
 class Freezes(Case):
+    def setUp(self):
+        super().setUp()
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.printed = os.path.join(folder, "printed")
+        self.enterContext(mock.patch.object(machines, "PRINTED", self.printed))
+
     def test_every_copy_finds_out_who_it_is_whenever_it_was_frozen(self):
         # The stand-in's threads stay behind in the program, and the copies don't use them.
         warnings.simplefilter("ignore", DeprecationWarning)
@@ -103,6 +116,51 @@ class Freezes(Case):
                     self.assertEqual(os.waitstatus_to_exitcode(os.wait()[1]), 0)
                 self.assertEqual({machine for machine, what in service.said if what == "who"}, {"0", "1", "2", "3"})
                 service.shutdown()
+
+    def test_a_copy_outlives_the_group_that_the_program_was_started_in(self):
+        warnings.simplefilter("ignore", DeprecationWarning)
+        for leads in False, True:
+            with self.subTest(leads=leads), Service() as service:
+                home = Frozen(service, 3)
+                home.leads = leads
+                number = home.fork(4)
+                if number:
+                    group = home.group
+                    print(f"copy {number}", flush=True)
+                    # What virtax's init does in a copy.
+                    if leads:
+                        os.killpg(group, signal.SIGKILL)
+                    time.sleep(0.3)
+                    home._talk("done x\n", 5)
+                    os._exit(0 if os.getsid(0) == os.getpid() != group else 4)
+                ends = [os.waitstatus_to_exitcode(os.wait()[1]) for _ in range(3)]
+                self.assertEqual(ends, 3 * [-signal.SIGKILL if leads else 0])
+                until = time.monotonic() + 5
+                while [what for _, what in service.said].count("done") < 3 and time.monotonic() < until:
+                    time.sleep(0.02)
+                self.assertEqual({machine for machine, what in service.said if what == "done"}, {"1", "2", "3"})
+                with open(self.printed) as file:
+                    self.assertEqual(sorted(file), ["copy 1\n", "copy 2\n", "copy 3\n"])
+                os.remove(self.printed)
+                service.shutdown()
+
+    def test_a_copy_that_can_not_find_out_who_it_is_says_so(self):
+        # Without a word nobody would know that it is no more: its machine goes on.
+        warnings.simplefilter("ignore", DeprecationWarning)
+        with Service() as service:
+            service.refuses = "who"
+            home = Frozen(service, 0)
+            with mock.patch.object(machines, "_address", lambda: f"10.0.0.{home.machine}"):
+                try:
+                    home.fork(4)
+                except braid.Error:
+                    pass
+            if home.machine:
+                os._exit(3)
+            for _ in range(3):
+                self.assertEqual(os.waitstatus_to_exitcode(os.wait()[1]), 1)
+            self.assertEqual({machine for machine, what in service.said if what == "lost"}, {"1", "2", "3"})
+            service.shutdown()
 
     def test_it_says_so_when_there_is_no_service(self):
         with socket.socket() as taken:

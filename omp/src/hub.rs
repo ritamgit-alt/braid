@@ -40,6 +40,9 @@ pub struct Done {
     pub threads: Vec<(Thread, Vec<u8>)>,
 }
 
+/// Longer than a copy tries to find out who it is, and then to reach the program.
+const LATE: Duration = Duration::from_secs(120);
+
 #[derive(Default)]
 pub struct Board {
     copies: u32,
@@ -53,8 +56,10 @@ pub struct Board {
     pub done: Vec<Option<Done>>,
     /// When each copy came, and when it was done.
     times: Vec<[Option<Instant>; 2]>,
-    /// The copies whose links have ended, and in which life.
-    pub gone: Vec<(u32, u32)>,
+    /// Since when each one is waited for.
+    since: Vec<Instant>,
+    /// The copies whose links have ended, in which life, and how.
+    pub gone: Vec<(u32, u32, String)>,
     pub failed: Option<String>,
     token: Token,
     most: u64,
@@ -69,6 +74,7 @@ impl Board {
             lives: vec![0; copies as usize],
             done: all().map(|_| None).collect(),
             times: vec![[None; 2]; copies as usize],
+            since: vec![Instant::now(); copies as usize],
             ..Board::default()
         }
     }
@@ -97,8 +103,14 @@ impl Board {
     pub fn again(&mut self, number: u32) -> u32 {
         let life = &mut self.lives[number as usize];
         *life += 1;
+        (self.times[number as usize], self.since[number as usize]) = ([None; 2], Instant::now());
         self.back.extend(self.took[number as usize].drain(..).filter(|piece| piece.0 < piece.1));
         *life
+    }
+
+    /// Whether this copy has not come for so long that it never will.
+    pub fn is_late(&self, number: u32) -> bool {
+        self.times[number as usize][0].is_none() && self.since[number as usize].elapsed() > LATE
     }
 
     pub fn life(&self, number: u32) -> u32 {
@@ -120,6 +132,11 @@ impl Board {
             format!("{came:.1}-{done:.1} s: {pieces}")
         });
         all.collect::<Vec<_>>().join(", ")
+    }
+
+    /// Whether any copy had something to do.
+    pub fn helped(&self) -> bool {
+        self.took.iter().skip(1).flatten().any(|piece| piece.0 < piece.1)
     }
 
     /// The copies that have not handed in what they did.
@@ -239,12 +256,13 @@ fn serve(woken: UnixStream) {
         links.retain_mut(|link| {
             let found = files[2 + at].found;
             at += 1;
-            if found == 0 || link.step(&mut board).is_ok() {
-                return true;
-            }
+            let error = match if found == 0 { Ok(()) } else { link.step(&mut board) } {
+                Ok(()) => return true,
+                Err(error) => error,
+            };
             if let Some((number, life)) = link.who {
                 if board.life(number) == life && board.done[number as usize].is_none() {
-                    board.gone.push((number, life));
+                    board.gone.push((number, life, error.to_string()));
                 }
             }
             false

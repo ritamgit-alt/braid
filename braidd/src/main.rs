@@ -282,27 +282,34 @@ impl Service {
             Ok(answer) => answer,
             Err(error) => format!("no {}", error.to_string().replace('\n', " ")),
         };
+        if answer.is_empty() {
+            return Ok(());
+        }
         write.write_all(format!("{answer}\n").as_bytes()).await?;
         Ok(())
     }
 
+    /// What the service says to that. Nothing means that it can't tell just now, and is to be asked again: a "no"
+    /// is final, and ends a copy.
     async fn answer(self: &Arc<Self>, line: &str, address: IpAddr) -> Result<String, Failure> {
         let words: Vec<&str> = line.split(' ').collect();
         let (what, id) = match words[..] {
             [what, id, ..] if id.len() == 32 && id.bytes().all(|it| it.is_ascii_hexdigit()) => (what, id),
             _ => return Err("there is no such question".into()),
         };
-        let caller = self.who_is(address).await?;
+        let later = |error: Failure| {
+            eprintln!("fork {id}: cannot answer {address} just now: {error}");
+            Ok(String::new())
+        };
+        let caller = match self.who_is(address).await {
+            Ok(caller) => caller,
+            Err(error) => return later(error),
+        };
         let its_own = self.forks().get(id).is_some_and(|fork| fork.parent == caller);
         if !its_own {
             let copy = match self.labelled(&caller).await {
                 Ok(copy) => copy,
-                // A copy has to know, so it asks again.
-                Err(error) if what == "who" => {
-                    eprintln!("fork {id}: cannot look up {caller}: {error}");
-                    return Ok("wait".into());
-                }
-                Err(error) => return Err(error),
+                Err(error) => return later(error),
             };
             if let Some(copy) = copy {
                 return match what {
@@ -320,7 +327,11 @@ impl Service {
                 };
             }
             // It may be a fork from before this service was started, or before the program was moved here.
-            if !self.look_for(id, &caller).await? {
+            let there_is = match self.look_for(id, &caller).await {
+                Ok(there_is) => there_is,
+                Err(error) => return later(error),
+            };
+            if !there_is {
                 return match what {
                     "fork" => {
                         let copies = words.get(2).ok_or("how many copies?")?.parse()?;
@@ -443,7 +454,10 @@ impl Service {
         let (service, id, parent) = (self.clone(), id.to_owned(), parent.clone());
         let watch = tokio::spawn(async move {
             tokio::select! {
-                () = service.gone(&parent) => eprintln!("fork {id}: the program's machine is gone"),
+                why = service.gone(&parent) => {
+                    let why = why.map_or(String::new(), |why| format!(": {why}"));
+                    eprintln!("fork {id}: the program's machine is gone{why}");
+                }
                 () = service.silent(&id) => eprintln!("fork {id}: the program has been silent for too long"),
             }
             // A task of its own, as this one is stopped when the fork ends.
@@ -462,11 +476,12 @@ impl Service {
         }
     }
 
-    /// Returns once the machine has stopped or is no more.
-    async fn gone(&self, machine: &MachineId) {
+    /// Returns once the machine has stopped or is no more, and says why if virtax does.
+    async fn gone(&self, machine: &MachineId) -> Option<String> {
         loop {
             match self.client.machine(machine).until(Phase::Stopped).await {
-                Ok(_) | Err(virtax::Error::Missing(_)) => return,
+                Ok(it) => return it.called_off.map(|off| off.why),
+                Err(virtax::Error::Missing(_)) => return None,
                 // The cluster does not answer just now. That says nothing of the machine.
                 Err(error) => eprintln!("cannot watch {machine}, and try again: {error}"),
             }
@@ -478,7 +493,9 @@ impl Service {
     fn watch(self: &Arc<Self>, id: &str, number: u32, machine: MachineId) {
         let (service, id) = (self.clone(), id.to_owned());
         tokio::spawn(async move {
-            service.gone(&machine).await;
+            if let Some(why) = service.gone(&machine).await {
+                eprintln!("fork {id}: the machine of copy {number} stopped: {why}");
+            }
             service.with(&id, |fork| {
                 if let Some(copy) = fork.copies.get_mut(&number).filter(|copy| copy.machine == Some(machine)) {
                     copy.ended = true;

@@ -572,8 +572,10 @@ unsafe fn conduct(undo: &mut Undo, mut left: Option<Duration>) -> Result<(), Ref
             let (copies, changed, worked) = split(job, &members, undo).map_err(Some)?;
             let took = start.elapsed();
             undo.shared += took;
-            // Soon there was no thread left that could go on, with almost nothing done.
-            if worked < left / (2 * copies) && state().threads.iter().any(|thread| thread.stop == Stop::Home) {
+            undo.helped |= hub().board().helped();
+            // Soon there was no thread left that could go on, with almost nothing done, or before any copy came.
+            let soon = if undo.helped { left / (2 * copies) } else { left / 2 };
+            if worked < soon && state().threads.iter().any(|thread| thread.stop == Stop::Home) {
                 return Err(Some("again and again its threads do what only one can do at a time".into()));
             }
             let took = took.as_secs_f64();
@@ -916,14 +918,17 @@ impl State {
         let missing = board.missing();
         for number in &missing {
             let life = board.life(*number);
-            if !board.gone.contains(&(*number, life)) && !ended.contains(number) {
-                continue;
-            }
+            let why = match board.gone.iter().find(|it| (it.0, it.1) == (*number, life)) {
+                Some((.., why)) => format!("its link ended: {why}"),
+                None if ended.contains(number) => "its machine stopped".into(),
+                None if board.is_late(*number) => "it never came".into(),
+                None => continue,
+            };
             made[*number as usize] += 1;
             if made[*number as usize] > AGAIN || !home.again(*number, board.again(*number)) {
-                return Err(format!("copy {number} was lost"));
+                return Err(format!("copy {number} was lost, as {why}"));
             }
-            chat(|| format!("copy {number} was lost, and is made again"));
+            chat(|| format!("copy {number} was lost, as {why}, and is made again"));
         }
         Ok(missing)
     }
@@ -1032,6 +1037,8 @@ struct Undo {
     /// How long one thread ran alone, and how long the work was shared.
     alone: Duration,
     shared: Duration,
+    /// Whether a copy has ever had anything to do.
+    helped: bool,
 }
 
 impl Undo {
@@ -1061,6 +1068,7 @@ impl Undo {
             output: Output::keep()?,
             alone: Duration::ZERO,
             shared: Duration::ZERO,
+            helped: false,
         })
     }
 

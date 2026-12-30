@@ -169,6 +169,22 @@ class Again(Case):
         ours = [*range(*second)] + [n for piece in mine for n in range(*piece)]
         self.assertEqual(sorted(theirs + ours), [*range(100)])
 
+    def test_a_copy_that_never_comes_is_lost(self):
+        with mock.patch.multiple(shares, _WORD=0.05, _LATE=0.4):
+            it = shares.Shares("127.0.0.1", b"t" * 16, 3)
+            self.addCleanup(it.close)
+            it.serve()
+            here = shares.Asks("127.0.0.1", it.port, b"t" * 16, 5, 1)
+            self.addCleanup(here.close)
+            self.assertEqual(it.gone(), frozenset())
+            time.sleep(0.6)
+            self.assertEqual(it.gone(), {(2, 0)})
+            it.again(2, 1)
+            time.sleep(0.2)
+            self.assertEqual(it.gone(), {(2, 0)}, "the next one has as much time as the first")
+            time.sleep(0.4)
+            self.assertEqual(it.gone(), {(2, 0), (2, 1)})
+
 
 if __name__ == "__main__":
     unittest.main()

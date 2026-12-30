@@ -38,6 +38,7 @@ if [ -z "${WORKERS:-}" ]; then
 fi
 umask 077
 mkdir -p "$home" ~/.ssh
+pin=$(cd "$(dirname "$0")" && pwd)/pin
 cd "$home"
 
 if [ ! -x vx ]; then
@@ -152,4 +153,14 @@ export VIRTAX_API=$address VIRTAX_API_KEY=\$(cat "$home/.virtax-state/api-key") 
 export WORKERS="${WORKERS:-}"
 ENV
 . ./env
+# Only for some servers, and infra/pin says why. PIN=1 has it on any.
+for at in ${WORKERS:-$address}; do
+    ssh -o BatchMode=yes "$USER@$at" "PIN=${PIN:-}"' ; intel() { grep -q GenuineIntel /proc/cpuinfo && grep -qw hypervisor /proc/cpuinfo; }
+        if [ -n "$PIN" ] || { grep -qs "Amazon EC2" /sys/class/dmi/id/sys_vendor && intel; }; then
+            systemctl -q is-active braid-pin && exit
+            sudo tee /usr/local/bin/braid-pin > /dev/null && sudo chmod 755 /usr/local/bin/braid-pin
+            sudo systemd-run -q --unit braid-pin /usr/local/bin/braid-pin
+            echo "$(hostname): each processor of a machine stays on one of this server"
+        fi' < "$pin"
+done
 vx node list

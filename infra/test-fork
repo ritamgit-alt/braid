@@ -46,7 +46,8 @@ while sleep 3; do
 done > /tmp/there &
 if [ -z "${FULL:-}" ]; then
     in_it python3 /braid/infra/many-forks.py "$forks" "$copies"
-elif in_it python3 /braid/infra/many-forks.py "$forks" "$copies" > /tmp/full 2>&1; then
+elif in_it sh -c 'df -h / | tail -1; dd if=/dev/urandom of=/filled bs=1M count=3300 status=none && sync' &&
+    in_it python3 /braid/infra/many-forks.py "$forks" "$copies" > /tmp/full 2>&1; then
     echo "the pool was never full" && exit 1
 else
     cat /tmp/full && grep -q 'no room for this fork' /tmp/full
