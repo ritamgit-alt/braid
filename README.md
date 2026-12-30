@@ -55,7 +55,8 @@ If something can't be split and stay right, all of the region is undone, and it 
 ## Results
 
 Three workers of 2 processors each against one of them, so 3 times as fast would be perfect. The results had the same
-bytes, or passed the program's own check, every time.
+bytes, or passed the program's own check, every time. The long picture ran once and the short one twice; the others are
+medians of three to six runs, but RSBench and smallpt ran once on one worker.
 
 | Program | One worker | Three workers | Times as fast |
 |---|---|---|---|
