@@ -2,7 +2,7 @@
 name: omp-cluster
 on:
   push:
-    paths: [infra/test-omp-speed, omp/time, .github/workflows/omp-cluster.yml]
+    paths: [.github/workflows/omp-cluster.yml]
 permissions:
   contents: read
   actions: read
