@@ -1,4 +1,4 @@
-# Known OpenMP programs, as they are, on one worker and split over six.
+# Known OpenMP programs, as they are, on one worker and split over six. Each has 80 s of work for one worker.
 name: omp-six
 on:
   workflow_dispatch:
