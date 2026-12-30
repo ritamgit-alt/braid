@@ -134,8 +134,8 @@ python3 examples/conflict.py
   traceback.
 - **A copy that dies is made again**, and the result is the same. See [When things break](docs/details.md#when-things-break).
 - **A Python program survives the loss of its own server during a fork.** It goes on in another machine, from where the
-  fork began. With 40 s of work and its server gone after 8 s, the right answer was there after 77 s, and 30 s of those
-  virtax takes to call a server dead.
+  fork began. With 40 s of work and its server gone after 8 s, the right answer was there after 77 to 85 s, and
+  30 s of those virtax takes to call a server dead.
 - **A number is never put together from two copies' bytes.** Changes are compared by whole elements.
 - **With `sum=True`, what each copy added is added up**, always in the order of the copies' numbers.
   The result does not depend on which copy was done first.
@@ -148,8 +148,9 @@ python3 examples/conflict.py
 - **Things broken on purpose on real servers:** copies, machines and the service killed, two at once, and a worker cut off from
   all others for 150 s. Lost copies were made again, and the answer was right. [The table](docs/details.md#when-things-break) has the
   seconds it cost.
-- **On virtax 0.1.26**, of 29 December: 100 forks in a row, everything broken on purpose on one server, and the 29 programs below.
-  The speeds above and the tests on several servers are from 0.1.18.
+- **On virtax 0.1.27**, of 30 December: 100 forks in a row, a pool that is full, everything broken on purpose on one server, the
+  29 programs below, the loss of the program's own server, and the speeds on six workers. The speeds on three workers and the
+  other tests on several servers are from 0.1.18.
 - **29 OpenMP programs** written to break it, and nine of NASA's benchmarks, which check their own results.
 - **One hang in 180 short runs** of a NASA program, found on 25 December: memory was copied while threads were still on
   their way to where they wait. After the fix it was 0 in 241.
