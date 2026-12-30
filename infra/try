@@ -10,7 +10,7 @@
 #   2. lets two copies change the same number,
 #   3. runs smallpt, a program that has never heard of Braid, with threads and split into COPIES machines.
 #
-# On one server this shows that the results are the same, not that it is faster: for that see infra/test-speed.
+# `infra/try build` only builds. On one server this shows that the results are the same, not that it is faster: for that see infra/test-speed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 copies=${COPIES:-4} home=${VIRTAX_HOME:-$HOME/virtax}
@@ -23,6 +23,7 @@ if [ ! -f python/braid/libbraid.so ] || [ ! -f omp/target/release/libbraid_omp.s
     docker run --rm -u "$(id -u)" -e HOME=/tmp -v "$PWD:/braid" -w /braid rust:1.71-bookworm \
         sh -ec './build; (cd omp && cargo build --release --offline); omp/get-programs built/programs'
 fi
+[ "${1:-}" != build ] || exit 0
 if [ ! -f "$home/env" ]; then
     say "making a virtax cluster of this server"
     infra/up-braid

@@ -12,7 +12,19 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - run: .github/make-room
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            braidd/target
+          key: fork-static-${{ hashFiles('braidd/Cargo.lock') }}
+      - name: Make room, and build
+        run: |
+          .github/make-room &
+          infra/try build
+          wait $!
+          # Its 1.5 GB are missing for virtax's pool otherwise.
+          docker image rm rust:1.71-bookworm > /dev/null
       - run: POOL=64GiB FILLED=10GiB infra/try
       - if: failure()
         run: sudo journalctl -u 'virtax-*' -n 80 --no-pager
