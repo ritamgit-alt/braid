@@ -1,0 +1,85 @@
+#!/bin/bash
+# Shows Braid on virtax, in about five minutes:
+#
+#     infra/try
+#
+# If there is no cluster yet, it makes one of this server first. infra/up says what that needs: it is for a server
+# that is thrown away. Then it starts one machine, and in it
+#
+#   1. draws a picture in that machine alone, and in COPIES machines,
+#   2. lets two copies change the same number,
+#   3. runs smallpt, a program that has never heard of Braid, with threads and split into COPIES machines.
+#
+# On one server this shows that the results are the same, not that it is faster: for that see infra/test-speed.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+copies=${COPIES:-4} home=${VIRTAX_HOME:-$HOME/virtax}
+say() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
+id() { jq -r .id; }
+
+if [ ! -f python/braid/libbraid.so ] || [ ! -f omp/target/release/libbraid_omp.so ] || [ ! -x built/programs/smallpt ]; then
+    say "building, for an older Linux than this one, so that it runs in any machine"
+    mkdir -p built
+    docker run --rm -u "$(id -u)" -e HOME=/tmp -v "$PWD:/braid" -w /braid rust:1.71-bookworm \
+        sh -ec './build; (cd omp && cargo build --release --offline); omp/get-programs built/programs'
+fi
+if [ ! -f "$home/env" ]; then
+    say "making a virtax cluster of this server"
+    infra/up-braid
+fi
+. "$home/env"
+
+say "one machine, for the program"
+net=$(vx network create --name try --json | id)
+boot=$(vx disk from-image docker.io/library/python:3.12-slim --name try-boot --json | id)
+vx disk wait "$boot"
+machine=$(vx machine create "$boot" --name program --cpus 1 --memory 512M --net "eth0=$net" --wait --json \
+    -- sleep infinity | id)
+watcher=
+clean() {
+    [ -z "$watcher" ] || kill "$watcher" 2> /dev/null || true
+    vx machine stop "$machine" --force --wait > /dev/null || true
+    vx machine remove "$machine" --disks all > /dev/null || true
+    vx network remove "$net" > /dev/null || true
+}
+trap clean EXIT
+in_it() { vx machine exec --no-terminal "$machine" --env BRAID_COPIES=machines --env PYTHONPATH=/braid/python "$@"; }
+tar -cz python examples omp/braid omp/target/release/libbraid_omp.so built/programs/smallpt |
+    vx machine exec --no-terminal --input "$machine" -- sh -c 'mkdir /braid && tar -xz -C /braid'
+in_it -- pip install --quiet --root-user-action=ignore numpy
+in_it -- sh -c 'apt-get -qq update && apt-get -qq install -y libgomp1 > /dev/null 2>&1'
+
+# Says which machines there are, whenever that changes.
+watch_it() {
+    local was= now
+    while sleep 0.3; do
+        now=$(vx machine list --json | jq -r '[.machines[] | select(.phase == "running") | "\(.name) on \(.on)"] | sort | join(", ")')
+        [ "$now" = "$was" ] || echo "    machines: $now"
+        was=$now
+    done
+}
+watch_it &
+watcher=$!
+
+same() { [ "$1" = "$2" ] && echo "    the same: $1" || { echo "NOT THE SAME: $1 and $2" >&2; exit 1; }; }
+
+say "1. a picture, in this machine alone, and in $copies machines"
+one=$(in_it -- python3 /braid/examples/render.py --copies 1 | tee /dev/stderr | awk '{print $NF}')
+many=$(in_it -- python3 /braid/examples/render.py --copies "$copies" | tee /dev/stderr | awk '{print $NF}')
+same "$one" "$many"
+
+say "2. two copies change the same number"
+in_it -- python3 /braid/examples/conflict.py | tee /tmp/braid-conflict
+grep -q 'both changed seats\[217\]' /tmp/braid-conflict
+
+say "3. smallpt by Kevin Beason, as g++ compiled it, with threads, and split into $copies machines"
+in_it -- bash -c 'cd /tmp && time -p /braid/built/programs/smallpt 40 2> /dev/null; sha256sum image.ppm'
+one=$(in_it -- sh -c 'sha256sum < /tmp/image.ppm; rm /tmp/image.ppm' | cut -c1-16)
+in_it --env BRAID_LOG=1 --env BRAID_LEAST=2 -- \
+    bash -c "cd /tmp && time -p /braid/omp/braid $copies /braid/built/programs/smallpt 40" 2>&1 |
+    tr '\r' '\n' | grep -aoE 'braid: .*|^real .*' | tee /tmp/braid-said
+many=$(in_it -- sh -c 'sha256sum < /tmp/image.ppm' | cut -c1-16)
+same "$one" "$many"
+grep -q 'came home' /tmp/braid-said
+
+say "all of it is right"

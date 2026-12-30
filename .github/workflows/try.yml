@@ -1,0 +1,18 @@
+# Shows Braid on virtax, on one of GitHub's servers. In a fork of this repository, anyone can start it under Actions.
+name: try
+on:
+  workflow_dispatch:
+  push:
+    paths: [infra/try, .github/workflows/try.yml]
+permissions:
+  contents: read
+jobs:
+  try:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: .github/make-room
+      - run: POOL=64GiB FILLED=10GiB infra/try
+      - if: failure()
+        run: sudo journalctl -u 'virtax-*' -n 80 --no-pager
