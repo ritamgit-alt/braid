@@ -18,6 +18,8 @@ PROGRAMS = {
     "ep": (lambda work: [], None),
     "XSBench": (lambda work: ["-s", "small", "-m", "event", "-l", str(100 * work)], 30000),
 }
+# XSBench keeps the number of its look-ups in 32 bits, which on fast servers is less than SECONDS of work.
+MOST = {"XSBench": (2**31 - 1) // 100}
 
 
 def run(before, name, work):
@@ -48,6 +50,7 @@ for name, (_, work) in PROGRAMS.items():
         # Part of it is the start, which is not more with more work.
         more = run([], name, 3 * work)[0]
         work = max(1, round(work * (1 + 2 * (seconds - first) / max(more - first, 0.01))))
+        work = min(work, MOST.get(name, work))
     plain, split, results = [], [], set()
     for _ in range(rounds):
         for before, times in (([], plain), ([braid, copies], split)):
