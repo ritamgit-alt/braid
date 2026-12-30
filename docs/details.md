@@ -49,6 +49,21 @@ The lost copy may still be alive, on a server that is only out of reach. So ever
 copy it comes from, and only the latest one counts. A copy that raises an exception is not made again: it would
 only raise it once more.
 
+**A Python program goes on when its own server is lost during a fork.** The point that its copies were made from
+is in the shared pool. Once virtax calls the worker dead, after 30 seconds, Braid's service on another worker makes
+a machine from that point. The program wakes in it at the start of the fork, hears that it is still the program, and
+gets new copies. The first machine is told to stop, so it does not start again when its server is back.
+
+- It may happen as often as `again` says, and not at all with `again=0`.
+- The program has another address then, and `fork.moved` is true. What it prints from there on is in
+  `/tmp/braid-copy.log` in its new machine, which has the name and the labels of the first.
+- What it did since the fork began is done again. If its server was only out of reach, both go on for a while. So
+  what it does outside of its memory can happen twice.
+- OpenMP programs are not started again, and neither is a program that is not in a fork.
+
+The tests in `braidd/src/lost.rs` run the service against a cluster in memory that loses workers. `infra/test-gone`
+takes a real server away, and has not run yet.
+
 `infra/test-ends` breaks things on purpose on a real virtax server, while a program is forked into 4 copies. After
 every case nothing may be left of the fork, and the next one has to work. This is the
 run of 30 December 2026, on virtax 0.1.26. The work alone takes 6 s where no other time is given:

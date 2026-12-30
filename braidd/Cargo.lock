@@ -102,10 +102,14 @@ dependencies = [
  "hyper-util",
  "prost",
  "tokio",
+ "tokio-stream",
  "tonic",
  "tonic-prost",
  "tower",
  "virtax",
+ "virtax-cluster-proto",
+ "virtax-control-api",
+ "virtax-machine",
 ]
 
 [[package]]

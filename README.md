@@ -157,7 +157,9 @@ every page, so there that part is not tested. [omp/README.md](omp/README.md#test
 
 - In Python only arrays made with `braid.zeros` and `braid.array` come back, and they are made before the fork.
 - What a copy does outside of memory, like sending a mail, can happen twice if that copy is lost and made again.
-- **If the program's own machine is lost, its work is lost too.** Only copies are made again.
+- **If the program's own server is lost during a fork, the program is started again on another one,** from where the
+  fork began. This is for Python only. So far it is tested with a cluster in memory, not with real servers. Between
+  forks a program is lost with its server.
 - A copy can't fork again. At most 64 copies, or as many as whoever runs the cluster allows.
 - The workers need processors with the same features.
 
