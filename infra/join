@@ -73,6 +73,13 @@ meet)
     done
     [ -n "$me" ] || { echo "this server is not needed"; echo role=none >> "$tell"; exit 0; }
 
+    # Linux lets a connection have a few MB under way, which on a line of 50 ms is some 300 Mbit/s, and a machine's
+    # memory comes over such lines. BBR also doesn't take each lost packet for a full line.
+    sudo modprobe tcp_bbr || true
+    for it in "tcp_rmem=4096 131072 67108864" "tcp_wmem=4096 131072 67108864" tcp_slow_start_after_idle=0 \
+        tcp_congestion_control=bbr; do
+        sudo sysctl -w "net.ipv4.$it" || true
+    done
     sudo modprobe wireguard
     sudo ip link add wg0 type wireguard
     # Ubuntu lets wg read keys only here.
