@@ -53,6 +53,8 @@ class Frozen(Machines):
         self.service, self.after, self.machine = service, after, 0
         #: Whether the program is the first of its group, as when nothing else was started with it.
         self.leads = self.group = None
+        #: For how long a copy can't reach the service. In the middle of that its group is ended.
+        self.away = 0
         self.pipe = os.pipe()
 
     def _step(self):
@@ -71,9 +73,22 @@ class Frozen(Machines):
                 raise TimeoutError("this machine has another address now")
         self.service.frozen = True
 
+    def _be_away(self):
+        now = time.monotonic()
+        self.since = getattr(self, "since", now)
+        if now - self.since < self.away / 2:
+            raise ConnectionRefusedError("connection refused")
+        if self.group:
+            group, self.group = self.group, None
+            os.killpg(group, signal.SIGKILL)
+        if now - self.since < self.away:
+            raise ConnectionRefusedError("connection refused")
+
     def _talk(self, line, seconds):
         if not self.machine:
             self._step()
+        elif self.away:
+            self._be_away()
         with socket.create_connection(self.service.server_address, timeout=seconds) as it:
             it.sendall(f"{self.machine} {line}".encode())
             while what_was_asked(line) == "fork" and not self.machine and self.service.id is None:
@@ -143,6 +158,24 @@ class Freezes(Case):
                     self.assertEqual(sorted(file), ["copy 1\n", "copy 2\n", "copy 3\n"])
                 os.remove(self.printed)
                 service.shutdown()
+
+    def test_a_copy_outlives_the_group_also_before_it_knows_who_it_is(self):
+        warnings.simplefilter("ignore", DeprecationWarning)
+        with Service() as service:
+            home = Frozen(service, 3)
+            home.leads, home.away = True, 0.6
+            with mock.patch.object(machines, "_address", lambda: f"10.0.0.{home.machine}"):
+                number = home.fork(4)
+            if number:
+                home._talk("done x\n", 5)
+                os._exit(0)
+            ends = [os.waitstatus_to_exitcode(os.wait()[1]) for _ in range(3)]
+            self.assertEqual(ends, 3 * [-signal.SIGKILL])
+            until = time.monotonic() + 5
+            while [what for _, what in service.said].count("done") < 3 and time.monotonic() < until:
+                time.sleep(0.02)
+            self.assertEqual({machine for machine, what in service.said if what == "done"}, {"1", "2", "3"})
+            service.shutdown()
 
     def test_a_copy_that_can_not_find_out_who_it_is_says_so(self):
         # Without a word nobody would know that it is no more: its machine goes on.

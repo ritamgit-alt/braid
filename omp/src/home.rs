@@ -133,6 +133,8 @@ pub struct Machines {
     ended: HashSet<u32>,
     looked: Option<Instant>,
     away: Option<Instant>,
+    /// The program's address, until this is known to be a copy and on its own.
+    before: Option<IpAddr>,
     /// The name that one program in this machine can have.
     only: Option<std::os::unix::net::UnixListener>,
 }
@@ -172,7 +174,7 @@ fn ask(service: SocketAddr, line: &str, long: Duration) -> Result<String, Not> {
 /// Takes a copy out of the group of processes that the program was started in.
 ///
 /// Who started the program with `vx machine exec` is connected to the first machine only. In a copy virtax's init
-/// finds nobody at the other end, and ends that group: since 0.1.26 after ten seconds at the latest.
+/// finds nobody at the other end, and ends that group: since 0.1.26 within 20 seconds.
 unsafe fn on_its_own() {
     if setsid() >= 0 {
         return;
@@ -202,6 +204,7 @@ impl Machines {
             ended: HashSet::new(),
             looked: None,
             away: None,
+            before: None,
             only: None,
         })
     }
@@ -210,12 +213,31 @@ impl Machines {
         ask(self.service, &format!("{}\n", format!("{what} {} {more}", self.id).trim_end()), long)
     }
 
-    fn insist(&self, what: &str, more: &str, patience: Duration) -> Result<String, Not> {
+    unsafe fn leave_the_group(&mut self) {
+        if self.before.take().is_some() {
+            on_its_own();
+        }
+    }
+
+    /// While the service is away a copy can't learn its number, but its address shows that it is one. It may not
+    /// wait for the number: by the time the service is back, virtax's init would have ended it.
+    fn leave_if_a_copy(&mut self) {
+        if let (Some(before), Some(now)) = (self.before, self.address()) {
+            if now != before {
+                unsafe { self.leave_the_group() };
+            }
+        }
+    }
+
+    fn insist(&mut self, what: &str, more: &str, patience: Duration) -> Result<String, Not> {
         let (mut long, mut pause) = (Duration::from_millis(100), Duration::from_millis(10));
         let until = Instant::now() + patience;
         loop {
             match self.ask(what, more, long) {
-                Err(Not::There(_)) if Instant::now() < until => sleep(pause),
+                Err(Not::There(_)) if Instant::now() < until => {
+                    self.leave_if_a_copy();
+                    sleep(pause);
+                }
                 answer => return answer,
             }
             long = (2 * long).min(Duration::from_secs(2));
@@ -234,10 +256,12 @@ impl Machines {
         self.be_the_only_one()?;
         self.forked = true;
         let before = self.address();
+        self.before = before;
         let who = self.wait_for_it(copies);
         if who.as_ref().map_or_else(|_| self.address() != before, |who| who.number > 0) {
-            unsafe { on_its_own() };
+            unsafe { self.leave_the_group() };
         }
+        self.before = None;
         who.map_err(|why| {
             // A copy that can't find out which one it is may not go on as if it were the program.
             if self.address() != before {
@@ -274,7 +298,10 @@ impl Machines {
                 }
                 Err(Not::Allowed(why)) => return Err(said.unwrap_or(Not::Allowed(why)).say(self.service)),
                 Err(away) if Instant::now() > until => return Err(away.say(self.service)),
-                Err(_) => long = (long * 3 / 2).min(Duration::from_secs(2)),
+                Err(_) => {
+                    long = (long * 3 / 2).min(Duration::from_secs(2));
+                    self.leave_if_a_copy();
+                }
             }
             if Instant::now() > until {
                 return Err(format!("the machine was not forked within {} seconds", PATIENCE.as_secs()));

@@ -49,8 +49,8 @@ def _on_its_own():
     """Takes a copy out of the group of processes that the program was started in.
 
     Who started the program with `vx machine exec` is connected to the first machine only. In a copy virtax's init
-    finds nobody at the other end, and ends that group: at the first thing it prints, and since 0.1.26 after ten
-    seconds at the latest.
+    finds nobody at the other end, and ends that group: at the first thing it prints, and since 0.1.26 also without
+    that, within 20 seconds.
     """
     # Python warns of threads that a child does not have. Here nothing waits for them.
     warnings.simplefilter("ignore", DeprecationWarning)
@@ -85,6 +85,8 @@ class Machines:
         #: How often this copy was lost before.
         self.life = 0
         self._wanted = {}
+        #: The program's address, until this is known to be a copy and on its own.
+        self._before = None
 
     def _talk(self, line, seconds):
         with socket.create_connection((SERVICE, PORT), timeout=seconds) as it:
@@ -110,6 +112,7 @@ class Machines:
             except OSError as error:
                 if time.monotonic() > until:
                     raise NoAnswer(error) from None
+            self._leave_if_a_copy()
             time.sleep(pause)
             seconds, pause = min(2 * seconds, 2), min(2 * pause, 0.2)
 
@@ -122,22 +125,40 @@ class Machines:
             return 0
         self._be_the_only_one()
         self._forked = True
-        before = _address()
+        before = self._before = _address()
         try:
             number = self._fork(copies)
             if number:
-                _on_its_own()
+                self._leave_the_group()
             return number
         except BaseException as error:
             # A copy that can't find out which one it is may not go on as if it were the program.
             if _address() != before:
                 self._give_up(error)
             raise
+        finally:
+            self._before = None
+
+    def _leave_the_group(self):
+        if self._before is not None:
+            self._before = None
+            _on_its_own()
+
+    def _leave_if_a_copy(self):
+        """While the service is away a copy can't learn its number, but its address shows that it is one.
+
+        It may not wait for the number: by the time the service is back, virtax's init would have ended it.
+        """
+        try:
+            if self._before is not None and _address() != self._before:
+                self._leave_the_group()
+        except OSError:
+            pass  # It has no address just now.
 
     def _give_up(self, error):
         """Ends a copy that is of no use. It says so, as its machine would go on, and nobody would know."""
         try:
-            _on_its_own()
+            self._leave_the_group()
             print(f"a copy can't find out which one it is, and ends: {error}", file=sys.stderr, flush=True)
             self.leave(False)
         except (Error, OSError):
@@ -184,6 +205,7 @@ class Machines:
                 raise said or error from None
             except OSError as error:
                 word, seconds = "", min(1.5 * seconds, 2)
+                self._leave_if_a_copy()
                 if time.monotonic() > until:
                     raise NoAnswer(error) from None
             if word == "you":

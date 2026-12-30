@@ -46,11 +46,16 @@ while sleep 3; do
 done > /tmp/there &
 if [ -z "${FULL:-}" ]; then
     in_it python3 /braid/infra/many-forks.py "$forks" "$copies"
-elif in_it sh -c 'df -h / | tail -1; dd if=/dev/urandom of=/filled bs=1M count=3300 status=none && sync' &&
-    in_it python3 /braid/infra/many-forks.py "$forks" "$copies" > /tmp/full 2>&1; then
-    echo "the pool was never full" && exit 1
 else
-    cat /tmp/full && grep -q 'no room for this fork' /tmp/full
+    # virtax takes back what forks have left, so it is the program's own data that fills the pool.
+    fill() { in_it sh -c "dd if=/dev/urandom of=/filled-$1 bs=1M count=$2 status=none && sync"; }
+    fill 0 7600
+    for more in $(seq 25); do
+        in_it python3 /braid/infra/many-forks.py 3 "$copies" > /tmp/full 2>&1 || break
+        fill "$more" 100
+    done
+    echo "with $more pieces of data more:" && tail -n 5 /tmp/full
+    grep -q 'no room for this fork' /tmp/full
 fi
 kill $!
 # The program itself, the copies of at most two forks, the one it makes and the one that goes, and those that
