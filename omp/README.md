@@ -92,6 +92,23 @@ is all that OpenMP can do, and in 6 copies on three workers. More than 3 times a
   1.78. So the distance and the servers matter as much as the program.
 - **Where the rest goes:** the copies of smallpt all ended within 0.7 s after the first run. But they began 1.3 to 3.6 s
   after the fork was asked for, the ones on one worker always last. XSBench's fork took 8.8 s.
+
+**On six workers with 4 processors each,** with 4 threads on one worker and in 24 copies on all. More than 6 times as
+fast is not possible. Measured on 30 December 2026 on virtax 0.1.27, medians of 3 runs, all in one go:
+
+| Program | 4 threads | 24 copies | Times as fast | Copies on other workers began after |
+|---|---|---|---|---|
+| RSBench | 76.6 s | 19.6 s | **3.92** | 4.2 to 6.5 s |
+| smallpt | 73.8 s | 22.6 s | **3.26** | 4.0 to 5.8 s |
+| XSBench | 90.5 s | 46.3 s | **1.95** | 13.0 to 16.9 s |
+
+- Three of the workers were 1 ms away from the storage that all share, one 16 ms and two 63 ms.
+- **The start costs the most.** Every other worker gets the program's memory from that one storage server, all at the
+  same time. The nearest began after 4 s, too.
+- **XSBench got slower from round to round,** also with threads alone: 78.1, 90.5 and 107.5 s, and in copies 32.8, 46.3
+  and 56.9 s. All ran in one machine that was forked again and again. Why is not known yet.
+- An earlier run, on workers 0.5 to 42 ms away, had 3.90 for RSBench and 3.56 for smallpt. One before that had 3.56 and
+  2.94, on workers up to 60 ms away and with Linux's usual limits for a connection. `infra/join` raises them since.
 - `BRAID_LOG=1` says for each region how long the fork took, and when each copy worked and on how many pieces.
 
 ## What is new, and what is not

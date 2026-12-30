@@ -1,7 +1,7 @@
 #!/bin/bash
 # Takes the server away that a forked program runs on. Braid's service on another one has to start the program again
 # from the point of its fork, and the result has to be right. It needs a cluster of at least three WORKERS whose
-# storage is not on them. The first of them is of no use afterwards.
+# storage is not on them. The first of them is of no use afterwards. docs/details.md says what came out.
 #
 # These servers can't be switched off, as each runs a job. So the first one's machines are killed all at once, and
 # nothing goes in or out of its network any more. To all others that is the same.

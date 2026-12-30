@@ -64,6 +64,14 @@ bytes, or passed the program's own check, every time.
 | NASA's EP, unchanged | 54.5 s | 26.9 s | **2.02** |
 | XSBench, unchanged | 53.8 s | 33.8 s | **1.59** |
 
+Six workers of 4 processors each, up to 63 ms apart, against one of them. Here 6 times as fast would be perfect:
+
+| Program | One worker | Six workers | Times as fast |
+|---|---|---|---|
+| RSBench, unchanged | 76.6 s | 19.6 s | **3.92** |
+| smallpt, unchanged | 73.8 s | 22.6 s | **3.26** |
+| XSBench, unchanged | 90.5 s | 46.3 s | **1.95** |
+
 **A program's first fork is slower,** as all of its memory has to travel: smallpt was only 1.7 and 1.4 times as fast in
 two recorded first runs. Work of a few seconds gains nothing. How it was measured, and the runs that looked worse:
 [Python](docs/details.md#speed), [OpenMP](omp/README.md#speed).
@@ -174,6 +182,7 @@ every page, so there that part is not tested. [omp/README.md](omp/README.md#test
 - **[Tributary](https://github.com/fexx301/tributary)**, another entry to this hackathon, was made in the same days and also joins the first two for
   OpenMP. It takes what Clang compiled, and does things that Braid can't: its OpenMP programs go on when their own server dies,
   and it merges files. By its README of 30 December, loops whose threads wait for each other, and loops with atomics, stay on one server.
+  On six servers of Google's it has 4.9 times for RSBench and 4.1 for XSBench, which is more than Braid has on GitHub's.
 - **New in Braid:** threads that stop in one machine and go on in another, for unchanged programs from GCC. And a fork for Python whose
   conflicts are named by element: `copies 2 and 4 both changed seats[217]`.
 

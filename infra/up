@@ -11,7 +11,8 @@
 # With WORKERS, the addresses of other servers, those are the workers and this server only controls
 # them. This user has to reach them by SSH. They keep all disks and saved memory in BUCKET, a bucket of
 # Google Cloud's as in https://docs.virtax.dev/setup/install/google-cloud.md, or without it in what
-# infra/pool serves here. AT is this server's address for them, if it is not the one of its default route.
+# infra/pool serves here. That has to be large enough, as each worker takes pieces of 64 GiB of it.
+# AT is this server's address for them, if it is not the one of its default route.
 #
 # MORE is text to add to the cluster's file, such as a host service.
 # POOL is the size of the storage that all disks and saved memory share. Its file takes only what is
