@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 400" role="img" aria-label="A thread runs in a copy on server 2. In front of an atomic instruction it is stopped. Its stack and registers go home to server 1, where it goes on with that very instruction.">
+<rect width="1000" height="400" rx="10" fill="#131A33"/>
+<rect x="28" y="40" width="944" height="130" rx="8" fill="#1B2445" stroke="#33406F"/>
+<text x="46" y="67" fill="#F2EDE1" font-size="16" text-anchor="start" font-weight="600" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">server 1</text>
+<text x="122" y="67" fill="#9AA6CF" font-size="15" text-anchor="start" font-weight="400" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">the program</text>
+<rect x="28" y="210" width="944" height="130" rx="8" fill="#1B2445" stroke="#33406F"/>
+<text x="46" y="237" fill="#F2EDE1" font-size="16" text-anchor="start" font-weight="600" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">server 2</text>
+<text x="122" y="237" fill="#9AA6CF" font-size="15" text-anchor="start" font-weight="400" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">copy 1, forked from it</text>
+<path d="M60 105 q12 -14 24 0 q12 14 24 0 q12 -14 24 0 q12 14 24 0 q12 -14 24 0 q12 14 24 0 q12 -14 24 0 q12 14 24 0 q12 -14 24 0 q12 14 24 0 q12 -14 24 0 q12 14 24 0" fill="none" stroke="#F2EDE1" stroke-width="5" stroke-linecap="round"/>
+<path d="M60 280 q12 -14 24 0 q12 14 24 0 q12 -14 24 0 q12 14 24 0 q12 -14 24 0 q12 14 24 0 q12 -14 24 0 q12 14 24 0 q12 -14 24 0 q12 14 24 0 q12 -14 24 0 q12 14 24 0 q12 -14 24 0 q12 14 24 0 q12 -14 24 0" fill="none" stroke="#4C9BF0" stroke-width="5" stroke-linecap="round"/>
+<text x="60" y="318" fill="#9AA6CF" font-size="15" text-anchor="start" font-weight="400" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">a thread adds up its part of the loop</text>
+<line x1="436" y1="252" x2="436" y2="306" stroke="#F0525A" stroke-width="4" stroke-linecap="round"/>
+<text x="452" y="268" fill="#F2EDE1" font-size="16" text-anchor="start" font-weight="400" font-family="ui-monospace,Menlo,Consolas,monospace">lock cmpxchg %rdx, (sum)</text>
+<text x="452" y="292" fill="#F0525A" font-size="15" text-anchor="start" font-weight="400" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">stopped right in front of it: the sum here is old</text>
+<path d="M436 246 C436 190 480 105 546 105" fill="none" stroke="#B9D4F2" stroke-width="3" stroke-dasharray="7 7"/>
+<text x="492" y="190" fill="#B9D4F2" font-size="15" text-anchor="start" font-weight="400" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">its stack, its registers and what it wrote go home</text>
+<rect x="554" y="99" width="11" height="11" rx="2" fill="#F2EDE1"/>
+<rect x="569" y="99" width="11" height="11" rx="2" fill="#B9D4F2"/>
+<rect x="584" y="99" width="11" height="11" rx="2" fill="#B9D4F2"/>
+<rect x="599" y="99" width="11" height="11" rx="2" fill="#F2EDE1"/>
+<rect x="614" y="99" width="11" height="11" rx="2" fill="#B9D4F2"/>
+<rect x="629" y="99" width="11" height="11" rx="2" fill="#B9D4F2"/>
+<path d="M654 105 q12 -14 24 0 q12 14 24 0 q12 -14 24 0 q12 14 24 0 q12 -14 24 0 q12 14 24 0 q12 -14 24 0 q12 14 24 0 q12 -14 24 0 q12 14 24 0 q12 -14 24 0" fill="none" stroke="#4C9BF0" stroke-width="5" stroke-linecap="round"/>
+<text x="654" y="74" fill="#F2EDE1" font-size="15" text-anchor="start" font-weight="400" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">it goes on with that very instruction,</text>
+<text x="654" y="142" fill="#F2EDE1" font-size="15" text-anchor="start" font-weight="400" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">in another machine</text>
+<text x="28" y="382" fill="#9AA6CF" font-size="13.5" text-anchor="start" font-weight="400" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">No source, no compiler, no change to the program. A machine code reader finds the instruction, and a signal handler returns on another server.</text>
+</svg>

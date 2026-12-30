@@ -1,28 +1,76 @@
 # Braid
 
-Fork a running program into many copies, and merge what they wrote back into it.
+**Fork a running program into virtax machines on several servers, and merge their memory back into it.**
+
+![One program forks into six machines on three servers. Each draws rows of one picture, shown in its colour. Then their memory is merged, and one program is left.](docs/fork.gif)
+
+*A recorded run, shown 3 times as fast as it was. Each colour is one machine.*
+
+virtax can fork a running machine. Nothing brought the copies back together. Braid does, in two ways:
+
+**In Python, a fork is one line.** Every copy already has all of the program's memory, because it is the program. There
+is no job to define, nothing to pickle and no data to send out.
 
 ```python
 import braid
 
 a = braid.zeros((1000, 1000))
-with braid.fork(8) as me:
+with braid.fork(6) as me:
     for row in me.each(1000):
         a[row] = work(row)
 # The copies are gone, and `a` has everyone's rows.
 ```
 
-There is no job to define, nothing to pickle and no data to send out: every copy already has all of
-the program's memory, because it is the program.
+**A program that has never heard of Braid needs no line at all.** `omp/` takes an OpenMP program as GCC compiled it, in
+C, C++ or Fortran, and splits its long loops over several servers. Nothing is changed or compiled again.
 
-**Where this stands (25 December 2026): each copy can be a virtax machine of its own**, forked from the
-one the program runs in, on the same server or on another one of the cluster. The tests do it on a
-cluster of one server and on one of three workers.
-Without virtax the copies are processes on one computer, and the rest works the same.
+```bash
+omp/braid 6 ./program
+```
 
-## Run it
+## A thread that stops on one server and goes on in another
 
-It needs Rust 1.71 or later, Python 3 and numpy.
+Most parallel loops don't only fill in their own rows. Their threads add up a sum, take a lock, or wait for each other,
+and a copy on another server would do that with old memory. Braid stops such a thread right there. A thread that is
+stopped is nothing but memory, so its stack and registers go home like everything else, and it goes on from that
+instruction, in another machine than the one it stopped in.
+
+![A thread runs in a copy on server 2. In front of an atomic instruction it is stopped. Its stack and its registers go home to server 1, where it goes on with that very instruction.](docs/thread.svg)
+
+If something can't be split and stay right, all of the region is undone, and it runs with ordinary threads.
+[omp/README.md](omp/README.md) says how, and what it can't do.
+
+## Results
+
+Three workers of 2 processors each against one of them, so 3 times as fast would be perfect. The results had the same
+bytes, or passed the program's own check, every time.
+
+| Program | One worker | Three workers | Times as fast |
+|---|---|---|---|
+| A picture in Python, long | 160.9 s | 59.2 s | **2.72** |
+| A picture in Python, short | 55.3 s | 21.6 s | **2.56** |
+| RSBench, unchanged | 41.5 s | 16.5 s | **2.51** |
+| smallpt, unchanged | 40.5 s | 19.0 s | **2.14** |
+| NASA's EP, unchanged | 54.5 s | 26.9 s | **2.02** |
+| XSBench, unchanged | 53.8 s | 33.8 s | **1.59** |
+
+**A program's first fork is slower,** as all of its memory has to travel: smallpt was only 1.7 and 1.4 times as fast in
+two recorded first runs. Work of a few seconds gains nothing. How it was measured, and the runs that looked worse:
+[Python](docs/details.md#speed), [OpenMP](omp/README.md#speed).
+
+## Try it
+
+**On virtax**, with one command. It makes a cluster of the server it runs on, or takes the one it made before. Then it
+draws a picture in one machine and in four, lets two copies change the same number, and splits smallpt.
+
+```bash
+infra/try
+```
+
+It needs a server that is thrown away afterwards: x86-64 with `/dev/kvm`, Linux 6.17 or later, docker, Rust, jq and sudo.
+Without one, fork this repository and start [**try**](.github/workflows/try.yml) under Actions: GitHub's servers will do.
+
+**On any computer**, with processes in place of machines. It needs Rust 1.71 or later, Python 3 and numpy.
 
 ```bash
 ./build
@@ -30,33 +78,34 @@ It needs Rust 1.71 or later, Python 3 and numpy.
 ```bash
 python3 examples/render.py --copies 8 --out examples/render.png
 ```
-
-The picture has the same bytes for any number of copies. The last word of the output is its hash.
-`python3 examples/conflict.py` shows what happens when two copies change the same number.
-
-## Programs that don't know of Braid
-
 ```bash
-omp/braid 6 ./program
+python3 examples/conflict.py
 ```
 
-`omp/` does the same for programs that were never written for it. It takes an OpenMP program as GCC compiled it, in C,
-C++ or Fortran, and splits its long parallel regions over virtax machines. Nothing is changed or compiled again.
-
-The threads of a region become stacks in memory that can stop in one machine and go on in another. If something can't
-be split and stay right, the region is undone and runs with ordinary threads, and Braid says why.
-
-On three workers with 2 processors each, four known programs were 1.6 to 2.5 times as fast as with threads on one of
-them, with the same results. [omp/README.md](omp/README.md) has the figures, how it works, what it can't do, and what
-others did before.
+**On a cluster of yours**, `braidd` is a host service: [infra/up-braid](infra/up-braid) shows its image and the lines for
+`cluster.toml`. Machines need nothing but this folder.
 
 ## How it works
 
-1. Braid's arrays live in a memory file that the program sees through a private mapping. The first
-   write to a page gives the program a page of its own. The file keeps what was there at the fork.
-2. At the end of the block, each copy asks the kernel which pages became its own, compares only those
-   with the file, and sends the elements that differ.
-3. The program checks everyone's changes against each other. Then it merges all of them, or none.
+1. **The program asks to be forked.** `braidd` runs on every worker as a virtax host service. It asks virtax which machine is
+   calling, takes a point of it with its memory, and starts the copies from that point, on all workers.
+2. **Every copy wakes inside the same call** and asks who it is. So no machine holds a key, and none can fork another.
+3. **The kernel keeps track of what is written.** Braid's arrays live in a memory file that the program sees through a private
+   mapping. The first write to a page gives a copy a page of its own, and the file keeps what was there at the fork.
+4. **Only what changed goes home.** Each copy asks the kernel which pages became its own, compares only those with the
+   file, and sends the elements that differ.
+5. **All or nothing.** The program checks everyone's changes against each other. Then it merges all of them, or none.
+
+### What each part of virtax does here
+
+| virtax has | Without it |
+|---|---|
+| Points with memory | Every input, stack and register would have to be sent to each copy |
+| Points in the shared pool | No copy on another worker, and no second try when one is lost |
+| Host services that know who calls | Each machine would need a key to fork itself |
+| Labels on machines and points | A service that crashed could not take up its forks again |
+| Pausing a machine | Each fork would fetch the program's memory anew. One finished copy stays on every other worker for 30 s, so only what changed since has to travel: about 4 MiB in place of 363 |
+| A network of the machines' own | Copies could not send their changes straight to the program |
 
 ## What you can count on
 
@@ -65,87 +114,22 @@ others did before.
   were at the fork.
 - **The same goes when a copy fails, or takes longer than you allow.** A copy's exception arrives with its
   traceback.
-- **A copy that dies is made again**, and the result is the same. See [When things break](#when-things-break).
+- **A copy that dies is made again**, and the result is the same. See [When things break](docs/details.md#when-things-break).
 - **A number is never put together from two copies' bytes.** Changes are compared by whole elements.
 - **With `sum=True`, what each copy added is added up**, always in the order of the copies' numbers.
   The result does not depend on which copy was done first.
 - What was printed before the fork is printed once, and nothing after the block runs in a copy.
 
-## What is new, and what is not
+## How hard it was tested
 
-Forking a machine from inside a program is from SnowFlock (2009), whose join ends the copies without
-their memory. Merging what copies wrote and catching their conflicts is from Determinator (2010), a
-research kernel. Braid's aim is both together, for ordinary Linux programs on real machines.
-
-All of this was made during the hackathon.
-
-## Limits
-
-- Only arrays made with `braid.zeros` and `braid.array` come back, and they are made before the fork.
-- An element that was written but has its old value again does not count as changed. Two copies that
-  write the same new value are still a conflict.
-- A sum of floating-point numbers can round differently than in one piece, or with another number of
-  copies.
-- A copy can't fork again. At most 64 copies, or fewer: whoever runs the cluster sets how many machines a program
-  may add, by the label `braid-most` on its machine or by `BRAID_MOST` for all the others.
-- Arrays are not freed before the program ends. A page that was written takes its memory twice.
-- **On virtax, every fork leaves about 64 MiB in the pool until the program's own disk is removed.** A
-  fork freezes a layer of that disk. virtax keeps the layer, doesn't merge it with others, and hands
-  out room in pieces of that size. After 100 forks there were 100 layers more, whether the program had
-  written to its disk or not. Braid refuses a fork that the pool may have no room for, and says so.
-- **A program that forks without a break waits longer now and then.** Each fork also freezes the
-  program's memory, and virtax can merge those layers only while no copy uses them. At 64 layers it has
-  to. On the small test servers the 64th fork took 4 to 5 seconds, and most took about 1.
-- **With several workers, one finished copy stays on each of the others for up to 30 seconds**, paused. A
-  worker drops the memory of a machine that is gone and would fetch all of it again for the next fork.
-  This way only what the program wrote since has to travel. Each such copy takes its share of the worker's
-  memory in virtax's count, as any machine does.
-- **The workers need processors with the same features.** A copy goes on in the middle of a program that
-  knows which instructions its processor has, and virtax starts it only where they all are. The same name
-  is not enough: a cloud can hide features on one server and show them on the next. Copies that a worker refuses
-  go to another one, and the program's next forks leave that worker out. With two AMD workers and an Intel one,
-  1 to 4 copies were refused in a program's first fork, and none in the three after it.
-- **What a copy does outside of Braid's arrays can happen twice**, like sending a mail, if that copy is lost and
-  made again. With `again=0` it can't.
-- **A program learns that a copy is lost between two turns of `me.each`, or else once its own part is done.**
-  A program that shares out its work with `me.share` or `me.stride` works to the end of its part first.
-
-## When things break
-
-**A copy that is lost is made again**, from the same frozen moment as the first time, if possible on another
-server. The program gives it the rows the lost one had, and the result is the same as if nothing had happened.
-Braid does this up to twice in a row for each copy, or as often as `braid.fork(8, again=5)` says. After that the
-fork ends with `CopyLost`, and Braid's arrays are as they were before it.
-
-The lost copy may still be alive, on a server that is only out of reach. So every report says which life of its
-copy it comes from, and only the latest one counts. A copy that raises an exception is not made again: it would
-only raise it once more.
-
-`infra/test-ends` breaks things on purpose on a real virtax server, while a program is forked into 4 copies. After
-every case nothing may be left of the fork, and the next one has to work. This is the run of 23 December 2026. The
-work alone takes 6 s where no other time is given:
-
-| What breaks | What comes of it |
-|---|---|
-| Braid's service crashes while the copies work, which takes 5 s | right after 8.2 s: the service goes on with the fork when it is back |
-| A copy's program is killed | right after 7.6 s |
-| A copy's machine is stopped | right after 10.6 s |
-| Two copies are killed at once | right after 8.1 s |
-| A copy is killed, and then the one in its place, with 8 s of work | right after 10.1 s |
-| The service crashes, and a copy is killed before it is back | right after 9.5 s |
-| A copy is killed, with `again=0` | `CopyLost` 1.0 s later |
-| The service crashes 50 to 650 ms after the program asked for a fork, with 1 s of work | right after 11 to 34 s |
-| The program is killed, and started again at once | its old copies go, and the new fork works |
-| The program's machine is stopped | its copies go too |
-
-`infra/test-mixed` cuts one of three workers off from all others for 150 s, while two of the 4 copies work there.
-The work alone takes 40 s, and the right answer was there after 52 s, long before the worker was back. The next
-fork left that worker out and took 2.9 s.
-
-virtax starts a service again that crashed, and waits longer each time it crashes soon after. A program that
-needs the service just then waits with it. At the fifth crash within about a minute that was 31 s.
-
-## Tests
+- **12,000 merges** in Rust and 400 whole programs in Python, made by chance, against a plain model that shares no code with Braid.
+- **A copy killed at 80 different moments**, from before it sends until after: all or nothing each time.
+- **Things broken on purpose on real servers:** copies, machines and the service killed, two at once, and a worker cut off from
+  all others for 150 s. Lost copies were made again, and the answer was right. [The table](docs/details.md#when-things-break) has the
+  seconds it cost.
+- **29 OpenMP programs** written to break it, and nine of NASA's benchmarks, which check their own results.
+- **One hang in 180 short runs** of a NASA program, found on 25 December: memory was copied while threads were still on
+  their way to where they wait. After the fix it was 0 in 241.
 
 ```bash
 cargo test
@@ -154,36 +138,29 @@ cargo test
 cd python/tests && python3 -m unittest
 ```
 
-- Random copies on random arrays, against a plain model that shares no code with Braid: 12,000 merges
-  in Rust and 400 whole programs in Python.
-- A copy killed at 80 different moments, from before it sends until after: all or nothing each time.
-- Copies killed at random moments and made again, also several times: every row is done, and counts once.
-- Copies that were given up but live on, and report before the ones in their place: they never count.
-- Strangers, wrong tokens, cut and damaged reports, and a copy that hangs.
+On Linux, `tests/arena.rs` also demands that the kernel names exactly the pages that were written. Elsewhere Braid compares
+every page, so there that part is not tested. [omp/README.md](omp/README.md#tests) has the tests for OpenMP.
 
-On Linux, `tests/arena.rs` also demands that the kernel names exactly the pages that were written.
-Elsewhere Braid compares every page, so there that part is not tested.
+## Limits
 
-## Speed
+- In Python only arrays made with `braid.zeros` and `braid.array` come back, and they are made before the fork.
+- What a copy does outside of memory, like sending a mail, can happen twice if that copy is lost and made again.
+- **If the program's own machine is lost, its work is lost too.** Only copies are made again.
+- A copy can't fork again. At most 64 copies, or as many as whoever runs the cluster allows.
+- Every fork leaves about 64 MiB in virtax's pool until the program's disk is removed.
+- The workers need processors with the same features.
 
-One picture from `examples/render.py`, drawn in one machine, in copies on the same worker, and in copies on
-three workers. Measured on 22 December 2026 with `infra/test-speed`, on servers of GitHub's with 2 processors
-each. Two of the workers were next to the storage, and the third was 46 ms away.
+[All of them, with the figures](docs/details.md#limits).
 
-| Workers | Copies | Short job | Long job |
-|---|---|---|---|
-| 1 | 1 | 71.8 s | 211.5 s |
-| 1 | 2 | 55.3 s | 160.9 s |
-| 3 | 3 | 30.2 s | 81.1 s |
-| 3 | 6 | 21.6 s | 59.2 s |
+## What is new, and what is not
 
-- **The best of three workers was 2.56 times as fast as the best of one, and 2.72 times with the long job.**
-  With one copy on each worker it was 2.38 and 2.61 times.
-- The short job ran twice, and these are the medians. The two runs were at most 3.3 % apart. The long job
-  ran once. All pictures of one job had the same bytes.
-- An earlier run on other servers, with one worker 65 ms away, gave 2.44 times for the short job.
-- A fork of 4 copies on three workers, from asking until everything was merged, took 1.3 s (median of 30; 1.1
-  to 4.6). On one server it took 0.7 to 1.3 s (medians of 100, on three different servers).
+- **SnowFlock** (2009) forked machines from inside a program. Its join ends the copies without their memory.
+- **Determinator** (2010) merged what copies wrote and caught their conflicts, in a research kernel.
+- **CAPE** (from 2011) runs OpenMP programs on clusters by fork and merge, but translates their source.
+- **[Tributary](https://github.com/fexx301/tributary)**, another entry to this hackathon, was made in the same days and also joins the first two for
+  OpenMP. It takes what Clang compiled, and does things that Braid can't: it goes on when the program's own server dies, and it
+  merges files. By its README of 30 December, loops whose threads wait for each other, and loops with atomics, stay on one server.
+- **New in Braid:** threads that stop in one machine and go on in another, for unchanged programs from GCC. And a fork for Python whose
+  conflicts are named by element: `copies 2 and 4 both changed seats[217]`.
 
-Don't measure this on a Mac: there a forked process runs the example about 30 % faster than the same program
-unforked, also without Braid.
+All of this was made during the hackathon, from 22 December 2026 on.

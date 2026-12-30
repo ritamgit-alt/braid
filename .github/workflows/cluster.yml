@@ -1,5 +1,5 @@
 # A virtax cluster of several of GitHub's servers: one that controls it and holds the storage, and three
-# workers. More servers start than are needed, to get four that are close to each other.
+# workers or as many as asked for. More servers start than are needed, to get some that are close to each other.
 name: cluster
 on:
   push:
@@ -11,6 +11,7 @@ on:
       omp: { type: boolean, default: false }
       # Record what the video shows.
       film: { type: boolean, default: false }
+      workers: { type: number, default: 3 }
 permissions:
   contents: read
   actions: read
@@ -18,7 +19,8 @@ concurrency:
   group: cluster
   cancel-in-progress: true
 env:
-  STARTED: ${{ inputs.mixed && 8 || 12 }}
+  STARTED: ${{ inputs.mixed && 8 || inputs.workers > 3 && 18 || 12 }}
+  NEEDED: ${{ inputs.workers || 3 }}
   MIXED: ${{ inputs.mixed && 1 || '' }}
 jobs:
   build:
@@ -50,7 +52,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        number: ${{ fromJSON(inputs.mixed && '[0, 1, 2, 3, 4, 5, 6, 7]' || '[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]') }}
+        number: ${{ fromJSON(inputs.mixed && '[0, 1, 2, 3, 4, 5, 6, 7]' || inputs.workers > 3 && '[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]' || '[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]') }}
     runs-on: ubuntu-26.04
     timeout-minutes: 40
     env:
@@ -69,7 +71,7 @@ jobs:
           for n in $(seq 0 $((STARTED - 1))); do
               until gh run download ${{ github.run_id }} -n said-$n -D said-$n 2> /dev/null; do sleep 2; done
           done
-          infra/join meet 4 "$GITHUB_OUTPUT"
+          infra/join meet $((NEEDED + 1)) "$GITHUB_OUTPUT"
 
       - if: steps.met.outputs.role == 'worker'
         run: |

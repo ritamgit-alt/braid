@@ -1,0 +1,15 @@
+# Known OpenMP programs, as they are, on one worker and split over six.
+name: omp-six
+on:
+  workflow_dispatch:
+  push:
+    paths: [.github/workflows/omp-six.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  cluster:
+    uses: ./.github/workflows/cluster.yml
+    with:
+      omp: true
+      workers: 6
