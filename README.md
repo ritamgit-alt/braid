@@ -28,6 +28,16 @@ C, C++ or Fortran, and splits its long loops over several servers. Nothing is ch
 omp/braid 6 ./program
 ```
 
+**With five minutes to spare,** read these in this order:
+
+| Look at | To see |
+|---|---|
+| [omp/src/threads.rs](omp/src/threads.rs) | How a thread is stopped on one server and goes on from the same instruction on another |
+| [omp/src/region.rs](omp/src/region.rs) | How a loop is split, and undone if it can't be split and stay right |
+| [braidd/src/main.rs](braidd/src/main.rs) | How virtax's points, labels and host services make, move and replace the copies |
+| [When things break](docs/details.md#when-things-break) | What was killed on purpose, and the seconds it cost |
+| [try](.github/workflows/try.yml) | All of it on a real virtax cluster, in about 8 minutes |
+
 ## A thread that stops in one machine and goes on in another
 
 Most parallel loops don't only fill in their own rows. Their threads add up a sum, take a lock, or wait for each other,
@@ -127,6 +137,8 @@ python3 examples/conflict.py
 - **Things broken on purpose on real servers:** copies, machines and the service killed, two at once, and a worker cut off from
   all others for 150 s. Lost copies were made again, and the answer was right. [The table](docs/details.md#when-things-break) has the
   seconds it cost.
+- **On virtax 0.1.26**, of 29 December: 100 forks in a row, everything broken on purpose on one server, and the 29 programs below.
+  The speeds above and the tests on several servers are from 0.1.18.
 - **29 OpenMP programs** written to break it, and nine of NASA's benchmarks, which check their own results.
 - **One hang in 180 short runs** of a NASA program, found on 25 December: memory was copied while threads were still on
   their way to where they wait. After the fix it was 0 in 241.

@@ -50,19 +50,20 @@ copy it comes from, and only the latest one counts. A copy that raises an except
 only raise it once more.
 
 `infra/test-ends` breaks things on purpose on a real virtax server, while a program is forked into 4 copies. After
-every case nothing may be left of the fork, and the next one has to work. This is the run of 23 December 2026. The
-work alone takes 6 s where no other time is given:
+every case nothing may be left of the fork, and the next one has to work. This is the
+run of 30 December 2026, on virtax 0.1.26. The work alone takes 6 s where no other time is given:
 
 | What breaks | What comes of it |
 |---|---|
-| Braid's service crashes while the copies work, which takes 5 s | right after 8.2 s: the service goes on with the fork when it is back |
+| Nothing, with 25 s of work | right after 26.1 s |
+| Braid's service crashes while the copies work, which takes 5 s | right after 7.4 s: the service goes on with the fork when it is back |
 | A copy's program is killed | right after 7.6 s |
-| A copy's machine is stopped | right after 10.6 s |
-| Two copies are killed at once | right after 8.1 s |
-| A copy is killed, and then the one in its place, with 8 s of work | right after 10.1 s |
-| The service crashes, and a copy is killed before it is back | right after 9.5 s |
-| A copy is killed, with `again=0` | `CopyLost` 1.0 s later |
-| The service crashes 50 to 650 ms after the program asked for a fork, with 1 s of work | right after 11 to 34 s |
+| A copy's machine is stopped | right after 7.8 s |
+| Two copies are killed at once | right after 8.4 s |
+| A copy is killed, and then the one in its place, with 8 s of work | right after 10.3 s |
+| The service crashes, and a copy is killed before it is back | right after 8.3 s |
+| A copy is killed, with `again=0` | `CopyLost` 1.2 s later |
+| The service crashes 50 to 650 ms after the program asked for a fork, with 1 s of work | right after 7 to 32 s |
 | The program is killed, and started again at once | its old copies go, and the new fork works |
 | The program's machine is stopped | its copies go too |
 
