@@ -23,7 +23,7 @@ trap 'echo "== the service said"; infra/on-workers sudo tail -n 60 /var/lib/virt
 for at in "${all[@]}"; do
     speeds=()
     for how in cubic "$(sysctl -n net.ipv4.tcp_congestion_control)"; do
-        speeds+=("$how $(iperf3 -c "$at" -C "$how" -t 3 -J | jq '.end.sum_received.bits_per_second / 1e6 | floor') Mbit/s")
+        speeds+=("$how $(timeout 15 iperf3 -c "$at" -C "$how" -t 3 -J | jq '.end.sum_received.bits_per_second / 1e6 | floor') Mbit/s")
     done
     echo "to $at: $(ping -qc3 -i0.2 "$at" | tail -1 | cut -d/ -f5) ms, ${speeds[*]}"
 done
@@ -33,7 +33,7 @@ in_it -- sh -c 'apt-get -qq update && apt-get -qq install -y libgomp1 libgfortra
 echo "$copies copies on ${#all[@]} workers of $threads processors each"
 in_it --env SECONDS="$work" -- /braid/omp/time /braid/built/programs "$copies" "$rounds" "${programs[@]}"
 echo "== the memory that came to each worker for the last forks"
-infra/on-workers sudo journalctl -u 'virtax-*' -o cat --no-pager |
-    grep -a 'a layer of memory was brought' | grep -aoE 'bytes=[0-9]{8,} took=[^ ]+ pool_wait_ms=[0-9]+' | tail -n 60 || true
+infra/on-workers sudo journalctl -u 'virtax-*' -o cat --no-pager --grep 'a layer of memory was brought' |
+    grep -aoE 'bytes=[0-9]{8,} took=[^ ]+ pool_wait_ms=[0-9]+' | tail -n 60 || true
 echo "== the service said"
 infra/on-workers sudo tail -n 40 /var/lib/virtax/services/host/braid/log

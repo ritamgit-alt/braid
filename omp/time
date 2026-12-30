@@ -26,8 +26,13 @@ def run(before, name, work):
     picture = Path("image.ppm")
     picture.unlink(missing_ok=True)
     start = time.monotonic()
-    done = subprocess.run([*before, f"./{name}", *PROGRAMS[name][0](work)], capture_output=True,
-                          env=os.environ | {"BRAID_LOG": "1", "BRAID_THREADS": str(4 * int(copies))})
+    try:
+        done = subprocess.run([*before, f"./{name}", *PROGRAMS[name][0](work)], capture_output=True,
+                              env=os.environ | {"BRAID_LOG": "1", "BRAID_THREADS": str(4 * int(copies))},
+                              timeout=5 * seconds)
+    except subprocess.TimeoutExpired as late:
+        said = (late.stderr or b"").decode(errors="replace")
+        sys.exit(f"{' '.join(late.cmd)} was not done after {5 * seconds:.0f} s, and said:\n{said}")
     took = time.monotonic() - start
     # The program may have left the cursor in the middle of a line.
     said = re.findall("braid: .*", done.stderr.decode())
@@ -55,6 +60,8 @@ for name, (_, work) in PROGRAMS.items():
     for _ in range(rounds):
         for before, times in (([], plain), ([braid, copies], split)):
             took, result, said = run(before, name, work)
+            how = "split" if before else "alone"
+            print(f"{time.strftime('%H:%M:%S')} {name} {how} {took:.1f} s", file=sys.stderr, flush=True)
             times.append(took)
             results.add(result)
     one, many = statistics.median(plain), statistics.median(split)
