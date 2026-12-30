@@ -4,6 +4,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 built=${BUILT:-built} rounds=${ROUNDS:-3}
+# How many seconds a program is to take on one worker, and which programs, if not all.
+work=${WORK:-40}
+read -ra programs <<< "${PROGRAMS:-}"
 read -ra all <<< "$WORKERS"
 threads=$(ssh -n -o BatchMode=yes "${all[0]}" nproc)
 copies=$((${#all[@]} * threads))
@@ -20,4 +23,4 @@ tar -cz omp/time omp/braid omp/target/release/libbraid_omp.so -C "$built/.." "$(
     vx machine exec --no-terminal --input "$machine" -- sh -c 'mkdir /braid && tar -xz -C /braid'
 in_it -- sh -c 'apt-get -qq update && apt-get -qq install -y libgomp1 libgfortran5 python3-minimal > /dev/null'
 echo "$copies copies on ${#all[@]} workers of $threads processors each"
-in_it -- /braid/omp/time /braid/built/programs "$copies" "$rounds"
+in_it --env SECONDS="$work" -- /braid/omp/time /braid/built/programs "$copies" "$rounds" "${programs[@]}"

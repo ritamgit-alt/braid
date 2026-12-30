@@ -61,8 +61,20 @@ gets new copies. The first machine is told to stop, so it does not start again w
   what it does outside of its memory can happen twice.
 - OpenMP programs are not started again, and neither is a program that is not in a fork.
 
-The tests in `braidd/src/lost.rs` run the service against a cluster in memory that loses workers. `infra/test-gone`
-takes a real server away, and has not run yet.
+`infra/test-gone` takes the program's server away 8 s after it began 40 s of work in 6 copies on three workers. It ran
+twice on 30 December 2026, on virtax 0.1.27:
+
+| | First run | Second run |
+|---|---|---|
+| The program runs in another machine | after 32.6 s | after 32.2 s |
+| All is done, with the right result | after 78.8 s | after 77.1 s |
+| The next fork, from the new machine | right | right |
+| Nothing else is left on the other servers | **no** | 30.3 s later |
+
+In the first run two paused copies of an earlier fork stayed, which only the lost server's service knew of. Now the
+service that starts the program again removes them. A lost server's disks can be removed only once it is back, and Braid
+goes on trying for an hour. The tests in `braidd/src/lost.rs` have more cases, with a cluster in memory: a second
+server lost, a server that is back at once or too late, and a service that crashes meanwhile.
 
 `infra/test-ends` breaks things on purpose on a real virtax server, while a program is forked into 4 copies. After
 every case nothing may be left of the fork, and the next one has to work. This is the

@@ -125,6 +125,9 @@ python3 examples/conflict.py
 - **The same goes when a copy fails, or takes longer than you allow.** A copy's exception arrives with its
   traceback.
 - **A copy that dies is made again**, and the result is the same. See [When things break](docs/details.md#when-things-break).
+- **A Python program survives the loss of its own server during a fork.** It goes on in another machine, from where the
+  fork began. With 40 s of work and its server gone after 8 s, the right answer was there after 77 s, and 30 s of those
+  virtax takes to call a server dead.
 - **A number is never put together from two copies' bytes.** Changes are compared by whole elements.
 - **With `sum=True`, what each copy added is added up**, always in the order of the copies' numbers.
   The result does not depend on which copy was done first.
@@ -157,9 +160,7 @@ every page, so there that part is not tested. [omp/README.md](omp/README.md#test
 
 - In Python only arrays made with `braid.zeros` and `braid.array` come back, and they are made before the fork.
 - What a copy does outside of memory, like sending a mail, can happen twice if that copy is lost and made again.
-- **If the program's own server is lost during a fork, the program is started again on another one,** from where the
-  fork began. This is for Python only. So far it is tested with a cluster in memory, not with real servers. Between
-  forks a program is lost with its server.
+- An OpenMP program is lost with its own server, and so is a Python program that is not in a fork just then.
 - A copy can't fork again. At most 64 copies, or as many as whoever runs the cluster allows.
 - The workers need processors with the same features.
 
@@ -171,8 +172,8 @@ every page, so there that part is not tested. [omp/README.md](omp/README.md#test
 - **Determinator** (2010) merged what copies wrote and caught their conflicts, in a research kernel.
 - **CAPE** (from 2011) runs OpenMP programs on clusters by fork and merge, but translates their source.
 - **[Tributary](https://github.com/fexx301/tributary)**, another entry to this hackathon, was made in the same days and also joins the first two for
-  OpenMP. It takes what Clang compiled, and does things that Braid can't: it goes on when the program's own server dies, and it
-  merges files. By its README of 30 December, loops whose threads wait for each other, and loops with atomics, stay on one server.
+  OpenMP. It takes what Clang compiled, and does things that Braid can't: its OpenMP programs go on when their own server dies,
+  and it merges files. By its README of 30 December, loops whose threads wait for each other, and loops with atomics, stay on one server.
 - **New in Braid:** threads that stop in one machine and go on in another, for unchanged programs from GCC. And a fork for Python whose
   conflicts are named by element: `copies 2 and 4 both changed seats[217]`.
 
