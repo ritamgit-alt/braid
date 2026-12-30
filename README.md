@@ -6,7 +6,7 @@
 
 *A recorded run, shown 3 times as fast as it was. Each colour is one machine.*
 
-virtax can fork a running machine. Nothing brought the copies back together. Braid does, in two ways:
+virtax can fork a running machine. Braid brings the copies back together, in two ways:
 
 **In Python, a fork is one line.** Every copy already has all of the program's memory, because it is the program. There
 is no job to define, nothing to pickle and no data to send out.
@@ -28,7 +28,7 @@ C, C++ or Fortran, and splits its long loops over several servers. Nothing is ch
 omp/braid 6 ./program
 ```
 
-## A thread that stops on one server and goes on in another
+## A thread that stops in one machine and goes on in another
 
 Most parallel loops don't only fill in their own rows. Their threads add up a sum, take a lock, or wait for each other,
 and a copy on another server would do that with old memory. Braid stops such a thread right there. A thread that is
